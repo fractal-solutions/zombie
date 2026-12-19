@@ -48,6 +48,16 @@ type PickTarget = "none" | "origin" | "destination" | "rider" | "zone";
 type IconName = "map" | "check" | "users" | "zones" | "trips";
 type FleetTab = "riders" | "customers" | "pricing";
 type TripTab = "trips" | "payouts";
+type ActivityItem = {
+  id: string;
+  tone: string;
+  title: string;
+  meta: string;
+  when?: string;
+  view: View;
+  rideId?: string;
+  tab?: TripTab;
+};
 type ConfirmState = { title: string; message: string; confirmLabel?: string; onConfirm: () => void };
 
 const fmtMoney = (value: number) => `KES ${Number(value ?? 0).toLocaleString("en-KE")}`;
@@ -294,21 +304,29 @@ export default function App() {
 
   const notifCount = kycApprovals.length + payoutApprovals.length;
   const recentActivity = useMemo(() => {
-    const items: Array<{ id: string; tone: string; title: string; meta: string; when?: string }> = [];
-    for (const a of kycApprovals.slice(0, 3)) items.push({ id: `k-${a.runId}`, tone: "warn", title: "KYC review needed", meta: a.prompt ?? "Rider onboarding", when: a.createdAt ?? undefined });
+    const items: ActivityItem[] = [];
+    for (const a of kycApprovals.slice(0, 3)) items.push({ id: `k-${a.runId}`, tone: "warn", title: "KYC review needed", meta: a.prompt ?? "Rider onboarding", when: a.createdAt ?? undefined, view: "queue" });
     for (const a of payoutApprovals.slice(0, 3)) {
-      const ride = rides.find((r) => r.id === a.runId.replace("payout:", ""));
+      const rideId = a.runId.replace("payout:", "");
+      const ride = rides.find((r) => r.id === rideId);
       const rider = riders.find((r) => r.id === ride?.rider_id);
-      items.push({ id: `p-${a.runId}`, tone: "warn", title: "Payout awaiting approval", meta: `${rider?.name ?? "Rider"} · ${ride ? fmtMoney(ride.estimated_fare) : "Ride payout"}`, when: a.createdAt ?? undefined });
+      items.push({ id: `p-${a.runId}`, tone: "warn", title: "Payout awaiting approval", meta: `${rider?.name ?? "Rider"} · ${ride ? fmtMoney(ride.estimated_fare) : "Ride payout"}`, when: a.createdAt ?? undefined, view: "queue", rideId });
     }
     for (const p of payments.slice(0, 4)) {
       const ride = rides.find((r) => r.id === p.ride_id);
       const rider = riders.find((r) => r.id === ride?.rider_id);
-      items.push({ id: `pay-${p.ride_id}`, tone: "ok", title: `Payout authorized · ${rider?.name ?? "Rider"}`, meta: `${fmtMoney(p.amount)} · ${ride?.client ?? shortId(p.ride_id)} · by ${p.authorized_by ?? "manager"}`, when: p.created_at });
+      items.push({ id: `pay-${p.ride_id}`, tone: "ok", title: `Payout authorized · ${rider?.name ?? "Rider"}`, meta: `${fmtMoney(p.amount)} · ${ride?.client ?? shortId(p.ride_id)} · by ${p.authorized_by ?? "manager"}`, when: p.created_at, view: "trips", rideId: p.ride_id, tab: "payouts" });
     }
-    for (const r of rides.slice(0, 4)) items.push({ id: `ride-${r.id}`, tone: "info", title: `${r.client}`, meta: `${r.origin_label ?? "Origin"} → ${r.destination_label ?? "Destination"} · ${fmtMoney(r.estimated_fare)}`, when: r.created_at });
+    for (const r of rides.slice(0, 4)) items.push({ id: `ride-${r.id}`, tone: "info", title: `${r.client}`, meta: `${r.origin_label ?? "Origin"} → ${r.destination_label ?? "Destination"} · ${fmtMoney(r.estimated_fare)}`, when: r.created_at, view: "trips", rideId: r.id, tab: "trips" });
     return items.slice(0, 8);
   }, [kycApprovals, payoutApprovals, payments, rides, riders]);
+
+  function openActivity(item: ActivityItem) {
+    setNotifOpen(false);
+    setView(item.view);
+    if (item.rideId) setDetailRideId(item.rideId);
+    if (item.tab) setTripTab(item.tab);
+  }
 
   async function mutate<T>(action: () => Promise<T>, message: string): Promise<T | undefined> {
     setBusy(true);
@@ -854,87 +872,118 @@ export default function App() {
       </div>
     </section>
   );
+  const requestPayout = (rideId: string) => void mutate(
+    () => api("/api/payouts/start", { method: "POST", body: JSON.stringify({ rideId }) }),
+    "Payout sent for approval",
+  );
+
   const queueView = (
     <section className="view view-page">
-      <div className="page-head compact">
+      <div className="queue-head">
         <div>
           <p className="eyebrow">Manager</p>
           <h1>Queue</h1>
         </div>
-        <div className="head-stats">
-          <span className="mini-stat"><strong>{notifCount}</strong> pending</span>
-          <span className="mini-stat"><strong>{unpaidRides.length}</strong> unpaid</span>
-        </div>
+        <span className={`queue-total ${notifCount + unpaidRides.length ? "" : "clear"}`}>
+          {notifCount + unpaidRides.length
+            ? `${notifCount + unpaidRides.length} need${notifCount + unpaidRides.length === 1 ? "s" : ""} your action`
+            : "All clear"}
+        </span>
       </div>
 
-      <div className="page-scroll">
-        <div className="panel-grid">
-          <Panel title="Payout approvals" badge={payoutApprovals.length} subtitle="Authorize rider payouts">
-            {payoutApprovals.length === 0 ? <p className="hint">No payouts waiting for approval.</p> : (
-              <div className="list">
-                {payoutApprovals.map((a) => {
-                  const ride = rides.find((r) => r.id === a.runId.replace("payout:", ""));
-                  return (
-                    <div className="list-row" key={`${a.runId}:${a.approvalId}`}>
-                      <div className="list-main">
-                        <strong>{ride ? fmtMoney(ride.estimated_fare) : "Payout"}</strong>
-                        <small>{ride ? `${ride.client} · ${ride.origin_label ?? "Origin"} → ${ride.destination_label ?? "Destination"}` : a.prompt ?? "Payout request"}</small>
-                        <small className="muted">Rider: {ride ? (riders.find((r) => r.id === ride.rider_id)?.name ?? ride.rider_id) : "—"} · {fmtWhen(a.createdAt)}</small>
-                      </div>
-                      <div className="list-actions">
-                        <button className="primary compact-btn" disabled={busy} onClick={() => decideApproval(a, true)}>Authorize</button>
-                        <button className="ghost-btn compact-btn" disabled={busy} onClick={() => decideApproval(a, false)}>Reject</button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </Panel>
+      <div className="page-scroll queue-scroll">
+        {notifCount === 0 && unpaidRides.length === 0 && (
+          <div className="queue-all-clear">
+            <span className="clear-mark">✓</span>
+            <div>
+              <strong>Nothing waiting</strong>
+              <p>Approvals and payout requests will show up here when they need you.</p>
+            </div>
+          </div>
+        )}
 
-          <Panel title="KYC reviews" badge={kycApprovals.length} subtitle="Verify rider documents">
-            {kycApprovals.length === 0 ? <p className="hint">No KYC reviews pending.</p> : (
-              <div className="list">
-                {kycApprovals.map((a) => {
-                  const rider = riders.find((r) => `kyc:${r.id}` === a.runId);
-                  return (
-                    <div className="list-row" key={`${a.runId}:${a.approvalId}`}>
-                      <div className="list-main">
-                        <strong>{rider?.name ?? "Rider"}</strong>
-                        <small>{rider?.phone ?? a.prompt ?? "KYC request"}</small>
-                        <small className="muted">{rider?.license_number ? `License ${rider.license_number}` : ""} {fmtWhen(a.createdAt)}</small>
-                      </div>
-                      <div className="list-actions">
-                        <button className="primary compact-btn" disabled={busy} onClick={() => decideApproval(a, true)}>Approve</button>
-                        <button className="ghost-btn compact-btn" disabled={busy} onClick={() => decideApproval(a, false)}>Reject</button>
-                      </div>
+        {payoutApprovals.length + kycApprovals.length > 0 && (
+          <section className="queue-section">
+            <div className="queue-section-head">
+              <h2>Needs your approval</h2>
+              <span className="queue-count">{payoutApprovals.length + kycApprovals.length}</span>
+            </div>
+            <div className="action-cards">
+              {payoutApprovals.map((a) => {
+                const rideId = a.runId.replace("payout:", "");
+                const ride = rides.find((r) => r.id === rideId);
+                const rider = riders.find((r) => r.id === ride?.rider_id);
+                return (
+                  <article className="action-card warn" key={`p-${a.runId}:${a.approvalId}`}>
+                    <div className="action-top">
+                      <span className="action-kind">Payout approval</span>
+                      <time>{fmtWhen(a.createdAt)}</time>
                     </div>
-                  );
-                })}
-              </div>
-            )}
-          </Panel>
-        </div>
+                    <h3>Authorize {rider?.name ?? "rider"}’s payout</h3>
+                    <p className="action-context">
+                      <strong>{ride ? fmtMoney(ride.estimated_fare) : "Payout"}</strong>
+                      {ride ? ` · ${ride.client} · ${ride.origin_label ?? "Origin"} → ${ride.destination_label ?? "Destination"}` : ` · ${a.prompt ?? "Payout request"}`}
+                    </p>
+                    <div className="action-buttons">
+                      <button className="primary compact-btn" disabled={busy} onClick={() => decideApproval(a, true)}>Authorize payout</button>
+                      <button className="ghost-btn compact-btn" disabled={busy} onClick={() => decideApproval(a, false)}>Reject</button>
+                    </div>
+                  </article>
+                );
+              })}
+              {kycApprovals.map((a) => {
+                const rider = riders.find((r) => `kyc:${r.id}` === a.runId);
+                return (
+                  <article className="action-card info" key={`k-${a.runId}:${a.approvalId}`}>
+                    <div className="action-top">
+                      <span className="action-kind">KYC review</span>
+                      <time>{fmtWhen(a.createdAt)}</time>
+                    </div>
+                    <h3>Verify {rider?.name ?? "rider"}’s documents</h3>
+                    <p className="action-context">
+                      {rider?.phone ?? a.prompt ?? "Rider onboarding"}
+                      {rider?.license_number ? ` · License ${rider.license_number}` : ""}
+                    </p>
+                    <div className="action-buttons">
+                      <button className="primary compact-btn" disabled={busy} onClick={() => decideApproval(a, true)}>Approve KYC</button>
+                      <button className="ghost-btn compact-btn" disabled={busy} onClick={() => decideApproval(a, false)}>Reject</button>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          </section>
+        )}
 
-        <Panel title="Unpaid trips" badge={unpaidRides.length} subtitle="Logged trips not yet authorized for payout">
-          {unpaidRides.length === 0 ? <p className="hint">All trips are paid out.</p> : (
-            <div className="list">
-              {unpaidRides.map((ride) => (
-                <div className="list-row" key={ride.id}>
-                  <div className="list-main">
-                    <strong>{fmtMoney(ride.estimated_fare)} <span className="muted">· {ride.client}</span></strong>
-                    <small>{ride.origin_label ?? "Origin"} → {ride.destination_label ?? "Destination"} · {ride.distance_km} km</small>
-                    <small className="muted">{riders.find((r) => r.id === ride.rider_id)?.name ?? ride.rider_id} · {fmtWhen(ride.created_at)}</small>
-                  </div>
-                  <div className="list-actions">
-                    <button className="primary compact-btn" disabled={busy} onClick={() => void mutate(() => api("/api/payouts/start", { method: "POST", body: JSON.stringify({ rideId: ride.id }) }), "Payout sent for approval")}>Request payout</button>
-                    <button className="ghost-btn compact-btn" onClick={() => setDetailRideId(ride.id)}>Details</button>
-                  </div>
-                </div>
-              ))}
+        <section className="queue-section">
+          <div className="queue-section-head">
+            <h2>Unpaid trips</h2>
+            <span className="queue-count">{unpaidRides.length}</span>
+          </div>
+          {unpaidRides.length === 0 ? (
+            <p className="hint">All trips are paid out.</p>
+          ) : (
+            <div className="action-cards">
+              {unpaidRides.map((ride) => {
+                const rider = riders.find((r) => r.id === ride.rider_id);
+                return (
+                  <article className="action-card" key={ride.id}>
+                    <div className="action-top">
+                      <span className="action-kind">Ready for payout</span>
+                      <time>{fmtWhen(ride.created_at)}</time>
+                    </div>
+                    <h3>{rider?.name ?? "Rider"} · {fmtMoney(ride.estimated_fare)}</h3>
+                    <p className="action-context">{ride.client} · {ride.origin_label ?? "Origin"} → {ride.destination_label ?? "Destination"} · {ride.distance_km} km</p>
+                    <div className="action-buttons">
+                      <button className="primary compact-btn" disabled={busy} onClick={() => requestPayout(ride.id)}>Request payout</button>
+                      <button className="ghost-btn compact-btn" onClick={() => { setDetailRideId(ride.id); setTripTab("trips"); setView("trips"); }}>View trip</button>
+                    </div>
+                  </article>
+                );
+              })}
             </div>
           )}
-        </Panel>
+        </section>
       </div>
     </section>
   );
@@ -1267,20 +1316,23 @@ export default function App() {
                 const rider = riders.find((r) => r.id === ride?.rider_id);
                 return (
                   <button className={`trip-row ${detailRideId === p.ride_id ? "selected" : ""}`} key={p.ride_id} onClick={() => setDetailRideId(p.ride_id)}>
-                    <span className="avatar-sm" style={{ background: rider?.color ?? "#888" }}>{(rider?.name ?? "?").slice(0, 1)}</span>
-                    <div className="trip-row-main">
-                      <div className="trip-row-top">
+                    <div className="trip-row-head">
+                      <span className="avatar-sm" style={{ background: rider?.color ?? "#888" }}>{(rider?.name ?? "?").slice(0, 1)}</span>
+                      <div className="trip-row-name">
                         <strong>{rider?.name ?? "Rider"}</strong>
-                        <span className="trip-fare">{fmtMoney(p.amount)}</span>
+                        <small>{ride?.client ?? `Ride ${shortId(p.ride_id)}`}</small>
                       </div>
-                      <div className="trip-route">{ride ? `${ride.client} · ${ride.origin_label ?? "Origin"} → ${ride.destination_label ?? "Destination"}` : `Ride ${shortId(p.ride_id)}`}</div>
-                      <div className="trip-meta">
-                        <span>By {p.authorized_by ?? "manager"}</span>
-                        <span>{fmtWhen(p.created_at)}</span>
-                        <span>Ref {shortId(p.run_id)}</span>
+                      <div className="trip-row-side">
+                        <span className="trip-fare">{fmtMoney(p.amount)}</span>
+                        <span className="status-pill authorized">authorized</span>
                       </div>
                     </div>
-                    <span className="status-pill authorized">authorized</span>
+                    <div className="trip-route">{ride ? `${ride.origin_label ?? "Origin"} → ${ride.destination_label ?? "Destination"}` : shortId(p.ride_id)}</div>
+                    <div className="trip-meta">
+                      <span>By {p.authorized_by ?? "manager"}</span>
+                      <span>{fmtWhen(p.created_at)}</span>
+                      <span>Ref {shortId(p.run_id)}</span>
+                    </div>
                   </button>
                 );
               })}
@@ -1295,21 +1347,24 @@ export default function App() {
                 const secondary = role === "manager" ? ride.client : (rider?.name ?? "Rider");
                 return (
                   <button className={`trip-row ${detailRideId === ride.id ? "selected" : ""}`} key={ride.id} onClick={() => setDetailRideId(detailRideId === ride.id ? null : ride.id)}>
-                    <span className="avatar-sm" style={{ background: rider?.color ?? "#888" }}>{(rider?.name ?? "?").slice(0, 1)}</span>
-                    <div className="trip-row-main">
-                      <div className="trip-row-top">
+                    <div className="trip-row-head">
+                      <span className="avatar-sm" style={{ background: rider?.color ?? "#888" }}>{(rider?.name ?? "?").slice(0, 1)}</span>
+                      <div className="trip-row-name">
                         <strong>{primary}</strong>
-                        <span className="trip-fare">{fmtMoney(ride.estimated_fare)}</span>
+                        <small>{secondary}</small>
                       </div>
-                      <div className="trip-route">{secondary} · {ride.origin_label ?? "Origin"} → {ride.destination_label ?? "Destination"}</div>
-                      <div className="trip-meta">
-                        <span>{ride.distance_km} km</span>
-                        <span>{ride.duration_min} min</span>
-                        {ride.pricing_plan_name && <span>{ride.pricing_plan_name}</span>}
-                        <span>{fmtWhen(ride.created_at)}</span>
+                      <div className="trip-row-side">
+                        <span className="trip-fare">{fmtMoney(ride.estimated_fare)}</span>
+                        <span className={`status-pill ${ride.payout_status}`}>{ride.payout_status}</span>
                       </div>
                     </div>
-                    <span className={`status-pill ${ride.payout_status}`}>{ride.payout_status}</span>
+                    <div className="trip-route">{ride.origin_label ?? "Origin"} → {ride.destination_label ?? "Destination"}</div>
+                    <div className="trip-meta">
+                      <span>{ride.distance_km} km</span>
+                      <span>{ride.duration_min} min</span>
+                      {ride.pricing_plan_name && <span>{ride.pricing_plan_name}</span>}
+                      <span>{fmtWhen(ride.created_at)}</span>
+                    </div>
                   </button>
                 );
               })}
@@ -1355,14 +1410,14 @@ export default function App() {
                 </div>
                 <div className="popover-list">
                   {recentActivity.length === 0 ? <p className="hint">No activity yet.</p> : recentActivity.map((item) => (
-                    <div className="popover-item" key={item.id}>
+                    <button className="popover-item" key={item.id} onClick={() => openActivity(item)} title={`Open ${item.title}`}>
                       <span className={`popover-dot ${item.tone}`} />
                       <div>
                         <strong>{item.title}</strong>
                         <small>{item.meta}</small>
                       </div>
                       <time>{fmtWhen(item.when)}</time>
-                    </div>
+                    </button>
                   ))}
                 </div>
               </div>
