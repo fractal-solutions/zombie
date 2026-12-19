@@ -1,7 +1,14 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
-import { computeRideMetrics, zoneFromRecord, type LngLat, type ZoneRecord } from "./geo";
+import {
+  computeRideMetrics,
+  zoneFromRecord,
+  DEFAULT_PRICING,
+  type LngLat,
+  type PricingPlan,
+  type ZoneRecord,
+} from "./geo";
 
 const dbPath = process.env.DISPATCH_DB ?? path.join(process.cwd(), "data", "dispatch.db");
 mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -82,6 +89,23 @@ db.exec(`
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
+  CREATE TABLE IF NOT EXISTS pricing_plans (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'full',
+    fixed_rate REAL NOT NULL DEFAULT 0,
+    base_fare REAL NOT NULL DEFAULT 80,
+    per_km REAL NOT NULL DEFAULT 35,
+    min_fare REAL NOT NULL DEFAULT 120,
+    multiplier REAL NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+
   CREATE INDEX IF NOT EXISTS rides_rider_idx ON rides(rider_id);
   CREATE INDEX IF NOT EXISTS ride_events_ride_idx ON ride_events(ride_id);
 `);
@@ -117,6 +141,9 @@ export type Ride = {
   origin_zone_id: string | null;
   destination_zone_id: string | null;
   estimated_fare: number;
+  pricing_plan_id: string | null;
+  pricing_plan_name: string | null;
+  pricing_kind: string | null;
   status: string;
   payout_status: string;
   created_at?: string;
@@ -145,15 +172,38 @@ export type Customer = {
   name: string;
   phone: string | null;
   note: string | null;
+  plan_id: string | null;
   created_at?: string;
 };
 
 type ZoneRow = ZoneRecord;
 
+type PricingRow = {
+  id: string;
+  name: string;
+  kind: "full" | "fixed";
+  fixed_rate: number;
+  base_fare: number;
+  per_km: number;
+  min_fare: number;
+  multiplier: number;
+  created_at?: string;
+};
+
 const all = <T>(sql: string, ...params: any[]): T[] =>
   db.query(sql).all(...params) as T[];
 const one = <T>(sql: string, ...params: any[]): T | null =>
   (db.query(sql).get(...params) as T | undefined) ?? null;
+
+/** Keep databases created before pricing plans usable. */
+function ensureColumn(table: string, column: string, definition: string) {
+  const columns = all<{ name: string }>(`PRAGMA table_info(${table})`).map((c) => c.name);
+  if (!columns.includes(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+}
+ensureColumn("customers", "plan_id", "TEXT");
+ensureColumn("rides", "pricing_plan_id", "TEXT");
+ensureColumn("rides", "pricing_plan_name", "TEXT");
+ensureColumn("rides", "pricing_kind", "TEXT");
 
 export function listZones() {
   return all<ZoneRow>("SELECT * FROM zones ORDER BY name").map(zoneFromRecord);
@@ -245,6 +295,18 @@ export function setRiderLocation(id: string, lat: number, lng: number) {
   return getRider(id);
 }
 
+/** Removes a rider together with their trips, events and payout records. */
+export function deleteRider(id: string) {
+  db.query(
+    "DELETE FROM ride_payments WHERE ride_id IN (SELECT id FROM rides WHERE rider_id = ?)",
+  ).run(id);
+  db.query(
+    "DELETE FROM ride_events WHERE ride_id IN (SELECT id FROM rides WHERE rider_id = ?)",
+  ).run(id);
+  db.query("DELETE FROM rides WHERE rider_id = ?").run(id);
+  return db.query("DELETE FROM riders WHERE id = ?").run(id).changes > 0;
+}
+
 export function listRides(limit = 100) {
   return all<Ride>("SELECT * FROM rides ORDER BY created_at DESC, rowid DESC LIMIT ?", limit);
 }
@@ -260,8 +322,9 @@ export function insertRide(input: RideInput) {
       origin_lat, origin_lng, destination_lat, destination_lng,
       origin_label, destination_label,
       distance_km, duration_min, origin_zone_id, destination_zone_id,
-      estimated_fare, status, payout_status
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      estimated_fare, pricing_plan_id, pricing_plan_name, pricing_kind,
+      status, payout_status
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     input.id,
     input.rider_id,
@@ -278,6 +341,9 @@ export function insertRide(input: RideInput) {
     input.origin_zone_id ?? null,
     input.destination_zone_id ?? null,
     input.estimated_fare,
+    input.pricing_plan_id ?? null,
+    input.pricing_plan_name ?? null,
+    input.pricing_kind ?? null,
     input.status ?? "logged",
     input.payout_status ?? "unpaid",
   );
@@ -364,17 +430,126 @@ export function metricsSummary() {
   };
 }
 
+/* --- Pricing plans --- */
+
+function planFromRow(row: PricingRow): PricingPlan {
+  return {
+    id: row.id,
+    name: row.name,
+    kind: row.kind === "fixed" ? "fixed" : "full",
+    fixedRate: row.fixed_rate,
+    baseFare: row.base_fare,
+    perKm: row.per_km,
+    minFare: row.min_fare,
+    multiplier: row.multiplier,
+  };
+}
+
+export function listPricingPlans() {
+  return all<PricingRow>("SELECT * FROM pricing_plans ORDER BY name").map(planFromRow);
+}
+
+export function getPricingPlan(id: string) {
+  const row = one<PricingRow>("SELECT * FROM pricing_plans WHERE id = ?", id);
+  return row ? planFromRow(row) : null;
+}
+
+export function insertPricingPlan(input: {
+  id?: string;
+  name: string;
+  kind: "full" | "fixed";
+  fixedRate?: number;
+  baseFare?: number;
+  perKm?: number;
+  minFare?: number;
+  multiplier?: number;
+}) {
+  const id = input.id ?? crypto.randomUUID();
+  const kind = input.kind === "fixed" ? "fixed" : "full";
+  db.query(
+    `INSERT INTO pricing_plans (id, name, kind, fixed_rate, base_fare, per_km, min_fare, multiplier)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       name=excluded.name, kind=excluded.kind, fixed_rate=excluded.fixed_rate,
+       base_fare=excluded.base_fare, per_km=excluded.per_km,
+       min_fare=excluded.min_fare, multiplier=excluded.multiplier`,
+  ).run(
+    id,
+    input.name.trim(),
+    kind,
+    Math.max(0, Number(input.fixedRate ?? 0) || 0),
+    Math.max(0, Number(input.baseFare ?? DEFAULT_PRICING.baseFare) || 0),
+    Math.max(0, Number(input.perKm ?? DEFAULT_PRICING.perKm) || 0),
+    Math.max(0, Number(input.minFare ?? DEFAULT_PRICING.minFare) || 0),
+    Number(input.multiplier ?? 1) || 1,
+  );
+  return getPricingPlan(id)!;
+}
+
+export function deletePricingPlan(id: string) {
+  db.query("UPDATE customers SET plan_id = NULL WHERE plan_id = ?").run(id);
+  return db.query("DELETE FROM pricing_plans WHERE id = ?").run(id).changes > 0;
+}
+
+export function getOverallPricing(): PricingPlan {
+  const row = one<{ value: string }>("SELECT value FROM settings WHERE key = 'overall_pricing'");
+  if (!row) return { ...DEFAULT_PRICING };
+  try {
+    const parsed = JSON.parse(row.value) as Partial<PricingPlan>;
+    return { ...DEFAULT_PRICING, ...parsed, kind: "full", fixedRate: 0 };
+  } catch {
+    return { ...DEFAULT_PRICING };
+  }
+}
+
+export function setOverallPricing(plan: Partial<PricingPlan>) {
+  const value: PricingPlan = {
+    ...getOverallPricing(),
+    baseFare: Math.max(0, Number(plan.baseFare ?? 0) || 0),
+    perKm: Math.max(0, Number(plan.perKm ?? 0) || 0),
+    minFare: Math.max(0, Number(plan.minFare ?? 0) || 0),
+    multiplier: Number(plan.multiplier ?? 1) || 1,
+  };
+  db.query(
+    "INSERT INTO settings (key, value) VALUES ('overall_pricing', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+  ).run(JSON.stringify(value));
+  return value;
+}
+
+/* --- Contracted customers --- */
+
 export function listCustomers() {
   return all<Customer>("SELECT * FROM customers ORDER BY name");
 }
 
-export function insertCustomer(input: { id?: string; name: string; phone?: string | null; note?: string | null }) {
+export function getCustomer(id: string) {
+  return one<Customer>("SELECT * FROM customers WHERE id = ?", id);
+}
+
+export function findCustomerByName(name: string) {
+  const trimmed = name.trim().toLowerCase();
+  return all<Customer>("SELECT * FROM customers").find((c) => c.name.trim().toLowerCase() === trimmed) ?? null;
+}
+
+export function insertCustomer(input: {
+  id?: string;
+  name: string;
+  phone?: string | null;
+  note?: string | null;
+  planId?: string | null;
+}) {
   const id = input.id ?? crypto.randomUUID();
   db.query(
-    `INSERT INTO customers (id, name, phone, note) VALUES (?, ?, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET name=excluded.name, phone=excluded.phone, note=excluded.note`,
-  ).run(id, input.name.trim(), input.phone?.trim() || null, input.note?.trim() || null);
-  return one<Customer>("SELECT * FROM customers WHERE id = ?", id)!;
+    `INSERT INTO customers (id, name, phone, note, plan_id) VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       name=excluded.name, phone=excluded.phone, note=excluded.note, plan_id=excluded.plan_id`,
+  ).run(id, input.name.trim(), input.phone?.trim() || null, input.note?.trim() || null, input.planId || null);
+  return getCustomer(id)!;
+}
+
+export function setCustomerPlan(id: string, planId: string | null) {
+  db.query("UPDATE customers SET plan_id = ? WHERE id = ?").run(planId || null, id);
+  return getCustomer(id);
 }
 
 export function deleteCustomer(id: string) {
@@ -382,13 +557,44 @@ export function deleteCustomer(id: string) {
 }
 
 function seed() {
+  if (!one<{ key: string }>("SELECT key FROM settings WHERE key = 'overall_pricing'")) {
+    setOverallPricing(DEFAULT_PRICING);
+  }
+  if (all<{ count: number }>("SELECT COUNT(*) AS count FROM pricing_plans")[0].count === 0) {
+    insertPricingPlan({
+      id: "plan-flat-450",
+      name: "Flat 450",
+      kind: "fixed",
+      fixedRate: 450,
+    });
+    insertPricingPlan({
+      id: "plan-express",
+      name: "Express",
+      kind: "full",
+      baseFare: 120,
+      perKm: 45,
+      minFare: 200,
+      multiplier: 1.25,
+    });
+    insertPricingPlan({
+      id: "plan-budget",
+      name: "Budget",
+      kind: "full",
+      baseFare: 60,
+      perKm: 28,
+      minFare: 90,
+      multiplier: 0.9,
+    });
+  }
   if (all<{ count: number }>("SELECT COUNT(*) AS count FROM customers")[0].count === 0) {
     [
-      ["cust-java", "Java House", "+254 20 444 0000", "Cafe chain"],
-      ["cust-yaya", "Yaya Centre Pharmacy", "+254 20 387 0000", "Pharmacy deliveries"],
-      ["cust-im", "I&M Bank Tower", "+254 20 322 1000", "Corporate documents"],
-      ["cust-sarit", "Sarit Centre", "+254 20 374 0000", "Mall office deliveries"],
-    ].forEach(([id, name, phone, note]) => insertCustomer({ id, name, phone, note }));
+      ["cust-java", "Java House", "+254 20 444 0000", "Cafe chain", "plan-flat-450"],
+      ["cust-yaya", "Yaya Centre Pharmacy", "+254 20 387 0000", "Pharmacy deliveries", null],
+      ["cust-im", "I&M Bank Tower", "+254 20 322 1000", "Corporate documents", "plan-express"],
+      ["cust-sarit", "Sarit Centre", "+254 20 374 0000", "Mall office deliveries", null],
+    ].forEach(([id, name, phone, note, planId]) =>
+      insertCustomer({ id: id as string, name: name as string, phone: phone as string, note: note as string, planId: planId as string | null }),
+    );
   }
   if (all<{ count: number }>("SELECT COUNT(*) AS count FROM zones")[0].count === 0) {
     insertZone({
@@ -536,6 +742,9 @@ function seed() {
         origin_zone_id: metrics.originZoneId,
         destination_zone_id: metrics.destinationZoneId,
         estimated_fare: metrics.estimatedFare,
+        pricing_plan_id: null,
+        pricing_plan_name: null,
+        pricing_kind: null,
         payout_status: trip.payout_status ?? "unpaid",
       });
       insertRideEvent({

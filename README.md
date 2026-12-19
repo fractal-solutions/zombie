@@ -7,14 +7,16 @@ Zombie is a mobile-first dispatch control app for a Nairobi bike fleet. It is bu
 ## What it does
 
 - **Rider mode**
-  - Log a trip from the fullscreen map: search a place or tap the map for pickup/destination.
+  - Log a trip from the fullscreen map: search a place, use your current location, or tap the map for pickup/destination.
   - Pick a contracted customer or enter a custom client; reason is preset to delivery.
+  - Pick a general pricing plan, or keep the default to use the overall plan/zone pricing. Choosing a contracted customer autofills their plan.
   - See trip history, payout state and rider KYC status.
 - **Manager mode**
-  - Live map of riders, zones and recent trips.
+  - Live map of riders, zones and recent trips, with toggles to show/hide each layer.
   - Draw/edit pricing zones from a bottom drawer.
+  - **Manage** section with Riders / Customers / Pricing tabs: edit the overall plan and create reusable plans that are either **fixed rate** (flat amount per trip) or **full configuration** (base fare, per-km, minimum, multiplier).
+  - Assign a plan to any contracted customer; riders get it automatically when they select that client.
   - Add riders, approve/reject KYC, authorize/reject payouts.
-  - Manage contracted customers/clients used to autofill rider trip forms.
   - Trips dashboard with distance, fares, duration, payout totals and rider/customer context; inspect payout details in the UI.
 - **Live updates** via WebSocket (`/ws`) with a 15-second poll/focus fallback — no manual refresh.
 
@@ -76,6 +78,7 @@ Seeding runs automatically on first start (only when tables are empty):
 - Zones: CBD, Westlands, Kilimani, Eastleigh, Industrial Area, South C
 - Riders: Wanjiku Njeri, Brian Otieno, Asha Mohamed, Kiptoo Chemutai, Peter Mwangi (KYC verified)
 - Customers: Java House, Yaya Centre Pharmacy, I&M Bank Tower, Sarit Centre
+- Pricing plans: Flat 450 (fixed), Express (full), Budget (full); overall plan defaults to `80 + 35/km`, minimum `120`
 - Trips: six realistic Nairobi deliveries; one pre-authorized payout
 
 The seeded data is for demo purposes. Zones are approximate and meant to be edited from the map.

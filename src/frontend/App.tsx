@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import MapView from "./MapView";
-import type { LngLat, Zone } from "../lib/geo";
+import MapView, { type MapLayers } from "./MapView";
+import type { LngLat, PricingPlan, Zone } from "../lib/geo";
 import type { Customer, Payment, Ride, Rider } from "../lib/db";
 
 type Approval = {
@@ -26,6 +26,7 @@ type Bootstrap = {
   rides: Ride[];
   payments: Payment[];
   customers: Customer[];
+  pricing: { overall: PricingPlan; plans: PricingPlan[] };
   events: unknown[];
   approvals: Approval[];
   runs: Run[];
@@ -45,6 +46,8 @@ type Role = "manager" | "rider";
 type View = "map" | "queue" | "riders" | "zones" | "trips";
 type PickTarget = "none" | "origin" | "destination" | "rider" | "zone";
 type IconName = "map" | "check" | "users" | "zones" | "trips";
+type FleetTab = "riders" | "customers" | "pricing";
+type ConfirmState = { title: string; message: string; confirmLabel?: string; onConfirm: () => void };
 
 const fmtMoney = (value: number) => `KES ${Number(value ?? 0).toLocaleString("en-KE")}`;
 const fmtKm = (value: number) => `${Number(value ?? 0).toLocaleString("en-KE", { maximumFractionDigits: 1 })} km`;
@@ -59,7 +62,7 @@ const shortId = (value: string) => value.length > 10 ? `${value.slice(0, 6)}…$
 const managerNav: Array<{ id: View; label: string; icon: IconName }> = [
   { id: "map", label: "Map", icon: "map" },
   { id: "queue", label: "Queue", icon: "check" },
-  { id: "riders", label: "Riders", icon: "users" },
+  { id: "riders", label: "Manage", icon: "users" },
   { id: "zones", label: "Zones", icon: "zones" },
   { id: "trips", label: "Trips", icon: "trips" },
 ];
@@ -69,6 +72,16 @@ const riderNav: Array<{ id: View; label: string; icon: IconName }> = [
 ];
 
 const storageKeys = { role: "zombie.role", view: "zombie.view", rider: "zombie.rider" };
+
+const emptyPlanForm = {
+  name: "",
+  kind: "full" as "full" | "fixed",
+  fixedRate: "450",
+  baseFare: "80",
+  perKm: "35",
+  minFare: "120",
+  multiplier: "1",
+};
 
 function storedValue(key: string): string | null {
   try { return window.localStorage.getItem(key); } catch { return null; }
@@ -136,9 +149,18 @@ export default function App() {
   const [newRider, setNewRider] = useState({ name: "", phone: "", id_number: "", license_number: "", lat: "", lng: "" });
   const [trip, setTrip] = useState({ client: "", reason: "Delivery", durationMin: "" });
   const [clientMode, setClientMode] = useState<"select" | "custom">("select");
-  const [newCustomer, setNewCustomer] = useState({ name: "", phone: "" });
+  const [tripPlanId, setTripPlanId] = useState("");
+  const [newCustomer, setNewCustomer] = useState({ name: "", phone: "", planId: "" });
+  const [planForm, setPlanForm] = useState(emptyPlanForm);
+  const [planEditId, setPlanEditId] = useState<string | null>(null);
+  const [overallForm, setOverallForm] = useState({ baseFare: "80", perKm: "35", minFare: "120", multiplier: "1" });
+  const [fleetTab, setFleetTab] = useState<FleetTab>("riders");
+  const [mapLayers, setMapLayers] = useState<MapLayers>({ zones: true, rides: true, riders: true });
+  const [confirm, setConfirm] = useState<ConfirmState | null>(null);
 
   const notifRef = useRef<HTMLDivElement>(null);
+  const searchSeq = useRef<Record<"origin" | "dest", number>>({ origin: 0, dest: 0 });
+  const searchTimers = useRef<Record<"origin" | "dest", number | undefined>>({ origin: undefined, dest: undefined });
 
   const refresh = useCallback(async (silent = false) => {
     try {
@@ -209,7 +231,11 @@ export default function App() {
       if (notifRef.current && !notifRef.current.contains(e.target as Node)) setNotifOpen(false);
     };
     document.addEventListener("mousedown", onDoc);
-    return () => document.removeEventListener("mousedown", onDoc);
+    return () => {
+      document.removeEventListener("mousedown", onDoc);
+      if (searchTimers.current.origin) window.clearTimeout(searchTimers.current.origin);
+      if (searchTimers.current.dest) window.clearTimeout(searchTimers.current.dest);
+    };
   }, []);
 
   const riders = data?.riders ?? [];
@@ -217,9 +243,21 @@ export default function App() {
   const rides = data?.rides ?? [];
   const payments = data?.payments ?? [];
   const customers = data?.customers ?? [];
+  const plans = data?.pricing?.plans ?? [];
+  const overall = data?.pricing?.overall ?? null;
   const approvals = data?.approvals ?? [];
   const activeRider = riders.find((r) => r.id === activeRiderId) ?? null;
   const nav = role === "manager" ? managerNav : riderNav;
+
+  useEffect(() => {
+    if (!overall) return;
+    setOverallForm({
+      baseFare: String(overall.baseFare),
+      perKm: String(overall.perKm),
+      minFare: String(overall.minFare),
+      multiplier: String(overall.multiplier),
+    });
+  }, [overall?.baseFare, overall?.perKm, overall?.minFare, overall?.multiplier]);
 
   useEffect(() => { if (!nav.some((item) => item.id === view)) setView("map"); }, [nav, view]);
 
@@ -230,6 +268,12 @@ export default function App() {
   const selectedRide = useMemo(() => rides.find((r) => r.id === selectedRideId) ?? null, [rides, selectedRideId]);
   const detailRide = useMemo(() => rides.find((r) => r.id === detailRideId) ?? null, [rides, detailRideId]);
   const detailPayment = useMemo(() => payments.find((p) => p.ride_id === detailRideId) ?? null, [payments, detailRideId]);
+
+  useEffect(() => {
+    if (visibleRides.length && !visibleRides.some((r) => r.id === detailRideId)) {
+      setDetailRideId(visibleRides[0].id);
+    }
+  }, [visibleRides, detailRideId]);
 
   const metrics = data?.metrics;
   const authorizedTotal = useMemo(() => payments.filter((p) => p.status === "authorized").reduce((s, p) => s + p.amount, 0), [payments]);
@@ -263,16 +307,18 @@ export default function App() {
     return items.slice(0, 8);
   }, [kycApprovals, payoutApprovals, payments, rides, riders]);
 
-  async function mutate(action: () => Promise<unknown>, message: string) {
+  async function mutate<T>(action: () => Promise<T>, message: string): Promise<T | undefined> {
     setBusy(true);
     try {
-      await action();
+      const result = await action();
       setNotice(message);
       setError("");
       await refresh(true);
+      return result;
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught));
       setNotice("");
+      return undefined;
     } finally {
       setBusy(false);
     }
@@ -296,6 +342,7 @@ export default function App() {
   function openZoneDrawer() {
     setTripOpen(false);
     setZoneOpen(true);
+    setMapLayers((prev) => ({ ...prev, zones: true }));
     setView("map");
   }
 
@@ -308,6 +355,24 @@ export default function App() {
     setPickTarget("none");
   }
 
+  function resetPlanForm() {
+    setPlanEditId(null);
+    setPlanForm(emptyPlanForm);
+  }
+
+  function editPlan(plan: PricingPlan) {
+    setPlanEditId(plan.id ?? null);
+    setPlanForm({
+      name: plan.name ?? "",
+      kind: plan.kind,
+      fixedRate: String(plan.fixedRate),
+      baseFare: String(plan.baseFare),
+      perKm: String(plan.perKm),
+      minFare: String(plan.minFare),
+      multiplier: String(plan.multiplier),
+    });
+  }
+
   function selectZone(zone: Zone) {
     setSelectedZoneId(zone.id);
     setZoneName(zone.name);
@@ -318,14 +383,28 @@ export default function App() {
     openZoneDrawer();
   }
 
-  async function search(which: "origin" | "dest", q: string) {
+  function search(which: "origin" | "dest", q: string) {
     if (which === "origin") setOriginQuery(q); else setDestQuery(q);
-    const res = await api<{ places: Place[] }>(`/api/places?q=${encodeURIComponent(q)}`).catch(() => ({ places: [] as Place[] }));
-    if (which === "origin") setOriginResults(res.places ?? []);
-    else setDestResults(res.places ?? []);
+    const seq = ++searchSeq.current[which];
+    if (searchTimers.current[which]) window.clearTimeout(searchTimers.current[which]);
+    searchTimers.current[which] = window.setTimeout(() => {
+      void api<{ places: Place[] }>(`/api/places?q=${encodeURIComponent(q)}`)
+        .then((res) => {
+          if (seq !== searchSeq.current[which]) return;
+          if (which === "origin") setOriginResults(res.places ?? []);
+          else setDestResults(res.places ?? []);
+        })
+        .catch(() => {
+          if (seq !== searchSeq.current[which]) return;
+          if (which === "origin") setOriginResults([]);
+          else setDestResults([]);
+        });
+    }, 180);
   }
 
   function pickPlace(which: "origin" | "dest", place: Place) {
+    searchSeq.current[which]++;
+    if (searchTimers.current[which]) window.clearTimeout(searchTimers.current[which]);
     const coords: LngLat = [place.lng, place.lat];
     if (which === "origin") {
       setOrigin(coords);
@@ -344,12 +423,16 @@ export default function App() {
 
   function handleMapClick(coords: LngLat) {
     if (pickTarget === "origin") {
+      searchSeq.current.origin++;
+      if (searchTimers.current.origin) window.clearTimeout(searchTimers.current.origin);
       setOrigin(coords);
       if (!originLabel) setOriginLabel("Pinned location");
       setOriginQuery(`${coords[1].toFixed(4)}, ${coords[0].toFixed(4)}`);
       setPickTarget("none");
       setNotice("Pickup pinned.");
     } else if (pickTarget === "destination") {
+      searchSeq.current.dest++;
+      if (searchTimers.current.dest) window.clearTimeout(searchTimers.current.dest);
       setDestination(coords);
       if (!destinationLabel) setDestinationLabel("Pinned location");
       setDestQuery(`${coords[1].toFixed(4)}, ${coords[0].toFixed(4)}`);
@@ -368,6 +451,39 @@ export default function App() {
     }
   }
 
+  function useMyLocation() {
+    searchSeq.current.origin++;
+    if (searchTimers.current.origin) window.clearTimeout(searchTimers.current.origin);
+    if (!("geolocation" in navigator)) {
+      setError("This browser does not support location sharing.");
+      return;
+    }
+    if (!window.isSecureContext) {
+      setError("Location sharing needs HTTPS or localhost. Open the app on localhost or over HTTPS to use this button.");
+      return;
+    }
+    setNotice("Getting your location…");
+    navigator.geolocation.getCurrentPosition(
+      (position) => {
+        const coords: LngLat = [position.coords.longitude, position.coords.latitude];
+        setOrigin(coords);
+        setOriginLabel("My location");
+        setOriginQuery("My location");
+        setOriginResults([]);
+        setPickTarget("none");
+        setNotice("Pickup set to your current location.");
+        setError("");
+      },
+      (err) => {
+        setError(err.code === 1
+          ? "Location permission was denied. Allow location access and try again."
+          : "Could not find your location. Try again or pin the pickup on the map.");
+        setNotice("");
+      },
+      { enableHighAccuracy: true, timeout: 10_000, maximumAge: 30_000 },
+    );
+  }
+
   const decideApproval = (approval: Approval, approved: boolean) => {
     const isKyc = approval.flowName === "rider-kyc";
     void mutate(
@@ -383,27 +499,30 @@ export default function App() {
 
   const submitTrip = () => {
     if (!activeRider || !origin || !destination) return;
-    void mutate(
-      () => api("/api/rides", {
-        method: "POST",
-        body: JSON.stringify({
-          riderId: activeRider.id,
-          client: trip.client || "Customer",
-          reason: trip.reason || "Delivery",
-          origin,
-          destination,
-          originLabel: originLabel || "Pickup",
-          destinationLabel: destinationLabel || "Drop-off",
-          durationMin: trip.durationMin ? Number(trip.durationMin) : undefined,
-        }),
-      }).then(() => {
-        setOrigin(null); setDestination(null); setOriginLabel(""); setDestinationLabel("");
-        setOriginQuery(""); setDestQuery(""); setTrip({ client: "", reason: "Delivery", durationMin: "" });
-        setClientMode("select");
-        setTripOpen(false);
+    void mutate(() => api<{ ride?: Ride }>("/api/rides", {
+      method: "POST",
+      body: JSON.stringify({
+        riderId: activeRider.id,
+        client: trip.client || "Customer",
+        reason: trip.reason || "Delivery",
+        origin,
+        destination,
+        originLabel: originLabel || "Pickup",
+        destinationLabel: destinationLabel || "Drop-off",
+        durationMin: trip.durationMin ? Number(trip.durationMin) : undefined,
+        planId: tripPlanId || null,
       }),
-      "Trip logged",
-    );
+    }), "Trip logged").then((res) => {
+      if (!res?.ride?.id) return;
+      setOrigin(null); setDestination(null); setOriginLabel(""); setDestinationLabel("");
+      setOriginQuery(""); setDestQuery(""); setTrip({ client: "", reason: "Delivery", durationMin: "" });
+      setClientMode("select");
+      setTripPlanId("");
+      setTripOpen(false);
+      setDetailRideId(res.ride.id);
+      setSelectedRideId(res.ride.id);
+      setView("trips");
+    });
   };
   // --- views ---
 
@@ -417,6 +536,7 @@ export default function App() {
           draftPolygon={draftPolygon}
           selectedZoneId={selectedZoneId}
           zoneMode={pickTarget === "zone"}
+          layers={mapLayers}
           onMapClick={handleMapClick}
           onDraftChange={setDraftPolygon}
           onRiderMove={(riderId, coords) =>
@@ -433,8 +553,17 @@ export default function App() {
         <div className="map-overlay">
           <div className="map-overlay-left">
             <span className="map-pill live"><span className="dot" />{connected ? "Live" : "Syncing"}</span>
-            <span className="map-pill">{visibleRides.length} trips</span>
-            <span className="map-pill">{riders.length} riders</span>
+            {([["zones", "Zones", zones.length], ["rides", "Trips", visibleRides.length], ["riders", "Riders", riders.length]] as [keyof MapLayers, string, number][]).map(([layer, label, count]) => (
+              <button
+                key={layer}
+                className={`map-pill layer-toggle ${mapLayers[layer] ? "on" : ""}`}
+                aria-pressed={mapLayers[layer]}
+                onClick={() => setMapLayers((prev) => ({ ...prev, [layer]: !prev[layer] }))}
+                title={`${mapLayers[layer] ? "Hide" : "Show"} ${label.toLowerCase()} on the map`}
+              >
+                <span className="dot" />{label} <b>{count}</b>
+              </button>
+            ))}
           </div>
         </div>
 
@@ -533,15 +662,18 @@ export default function App() {
                 <div className="search-row">
                   <input
                     value={originQuery}
-                    onChange={(e) => void search("origin", e.target.value)}
-                    onFocus={() => { if (!originQuery) void search("origin", ""); }}
+                    onChange={(e) => search("origin", e.target.value)}
+                    onFocus={() => { if (!originQuery) search("origin", ""); }}
                     placeholder="Search a place or tap map"
                   />
+                  <button className="map-pick-btn location-btn" onClick={useMyLocation} title="Use my current location">
+                    <CrosshairIcon />
+                  </button>
                   <button className={`map-pick-btn ${pickTarget === "origin" ? "active" : ""}`} onClick={() => setPickTarget(pickTarget === "origin" ? "none" : "origin")} title="Pick on map">
                     <PinIcon />
                   </button>
                 </div>
-                {originResults.length > 0 && pickTarget !== "origin" && (
+                {originResults.length > 0 && pickTarget !== "origin" ? (
                   <div className="search-results">
                     {originResults.map((p) => (
                       <button key={`${p.name}-${p.lat}`} className="search-result" onClick={() => pickPlace("origin", p)}>
@@ -549,7 +681,9 @@ export default function App() {
                       </button>
                     ))}
                   </div>
-                )}
+                ) : originQuery.length >= 2 && pickTarget !== "origin" ? (
+                  <p className="hint">No matches for “{originQuery}”. Try another name or tap the map.</p>
+                ) : null}
                 {origin && <p className="coord-hint">Pinned: {originLabel || "Pickup"} ({origin[1].toFixed(4)}, {origin[0].toFixed(4)})</p>}
               </div>
 
@@ -558,15 +692,15 @@ export default function App() {
                 <div className="search-row">
                   <input
                     value={destQuery}
-                    onChange={(e) => void search("dest", e.target.value)}
-                    onFocus={() => { if (!destQuery) void search("dest", ""); }}
+                    onChange={(e) => search("dest", e.target.value)}
+                    onFocus={() => { if (!destQuery) search("dest", ""); }}
                     placeholder="Search a place or tap map"
                   />
                   <button className={`map-pick-btn ${pickTarget === "destination" ? "active" : ""}`} onClick={() => setPickTarget(pickTarget === "destination" ? "none" : "destination")} title="Pick on map">
                     <PinIcon />
                   </button>
                 </div>
-                {destResults.length > 0 && pickTarget !== "destination" && (
+                {destResults.length > 0 && pickTarget !== "destination" ? (
                   <div className="search-results">
                     {destResults.map((p) => (
                       <button key={`${p.name}-${p.lat}`} className="search-result" onClick={() => pickPlace("dest", p)}>
@@ -574,7 +708,9 @@ export default function App() {
                       </button>
                     ))}
                   </div>
-                )}
+                ) : destQuery.length >= 2 && pickTarget !== "destination" ? (
+                  <p className="hint">No matches for “{destQuery}”. Try another name or tap the map.</p>
+                ) : null}
                 {destination && <p className="coord-hint">Pinned: {destinationLabel || "Destination"} ({destination[1].toFixed(4)}, {destination[0].toFixed(4)})</p>}
               </div>
 
@@ -582,8 +718,16 @@ export default function App() {
                 <label>Client
                   <select value={clientMode === "custom" ? "__custom__" : trip.client} onChange={(e) => {
                     const v = e.target.value;
-                    if (v === "__custom__") { setClientMode("custom"); setTrip({ ...trip, client: "" }); }
-                    else { setClientMode("select"); setTrip({ ...trip, client: v }); }
+                    if (v === "__custom__") {
+                      setClientMode("custom");
+                      setTrip({ ...trip, client: "" });
+                      setTripPlanId("");
+                    } else {
+                      const customer = customers.find((c) => c.name === v);
+                      setClientMode("select");
+                      setTrip({ ...trip, client: v });
+                      setTripPlanId(customer?.plan_id ?? "");
+                    }
                   }}>
                     <option value="">Select client</option>
                     {customers.map((c) => <option key={c.id} value={c.name}>{c.name}</option>)}
@@ -599,10 +743,21 @@ export default function App() {
                     <option>Other</option>
                   </select>
                 </label>
+                <label>Pricing plan
+                  <select value={tripPlanId} onChange={(e) => setTripPlanId(e.target.value)}>
+                    <option value="">Overall / zone pricing</option>
+                    {plans.map((p) => <option key={p.id} value={p.id}>{p.name}{p.kind === "fixed" ? " (fixed)" : ""}</option>)}
+                  </select>
+                </label>
               </div>
               {clientMode === "custom" && (
                 <label style={{ marginTop: 10 }}>Custom client name<input value={trip.client} onChange={(e) => setTrip({ ...trip, client: e.target.value })} placeholder="Enter client name" /></label>
               )}
+              <p className="hint">
+                {tripPlanId
+                  ? `Using ${plans.find((p) => p.id === tripPlanId)?.name ?? "selected plan"}.`
+                  : `No plan selected — fares use the overall plan (${overall ? `${fmtMoney(overall.baseFare)} + ${fmtMoney(overall.perKm)}/km` : "configured by manager"}) unless a pricing zone applies.`}
+              </p>
 
               <button className="primary block-btn" disabled={!canSubmitTrip} onClick={submitTrip}>
                 {busy ? "Saving..." : "Log trip"}
@@ -781,79 +936,179 @@ export default function App() {
     </section>
   );
 
+  const ridersPanel = (
+    <>
+      <Panel title="Add rider" subtitle="Creates the rider and starts KYC review">
+        <div className="form-grid compact">
+          <label>Name<input value={newRider.name} onChange={(e) => setNewRider({ ...newRider, name: e.target.value })} placeholder="Full name" /></label>
+          <label>Phone<input value={newRider.phone} onChange={(e) => setNewRider({ ...newRider, phone: e.target.value })} placeholder="+254..." /></label>
+          <label>ID number<input value={newRider.id_number} onChange={(e) => setNewRider({ ...newRider, id_number: e.target.value })} /></label>
+          <label>License<input value={newRider.license_number} onChange={(e) => setNewRider({ ...newRider, license_number: e.target.value })} /></label>
+        </div>
+        <div className="row">
+          <button className={pickTarget === "rider" ? "active" : ""} onClick={() => { setView("map"); setPickTarget("rider"); setZoneOpen(false); setTripOpen(false); }}>
+            {pickTarget === "rider" ? "Picking on map…" : (newRider.lat ? "Location pinned" : "Pin location on map")}
+          </button>
+          <button className="primary" disabled={busy || !newRider.name.trim() || !newRider.phone.trim()}
+            onClick={() => void mutate(() => api("/api/riders", { method: "POST", body: JSON.stringify({ ...newRider, lat: newRider.lat ? Number(newRider.lat) : null, lng: newRider.lng ? Number(newRider.lng) : null }) }).then(() => setNewRider({ name: "", phone: "", id_number: "", license_number: "", lat: "", lng: "" })), "Rider added")}>
+            Add rider
+          </button>
+        </div>
+        {newRider.lat && <p className="hint">Pinned: {Number(newRider.lat).toFixed(4)}, {Number(newRider.lng).toFixed(4)}</p>}
+      </Panel>
+
+      <Panel title="Fleet" badge={riders.length} subtitle="Open a rider's trip form or remove them from the fleet">
+        <div className="list">
+          {riders.map((rider) => (
+            <div className="list-row" key={rider.id}>
+              <span className="avatar-sm" style={{ background: rider.color }}>{rider.name.slice(0, 1)}</span>
+              <div className="list-main">
+                <strong>{rider.name}</strong>
+                <small>{rider.phone} · {rider.license_number || "No license"}</small>
+              </div>
+              <div className="list-actions">
+                <span className={`status-pill ${rider.kyc_status}`}>{rider.kyc_status}</span>
+                <button className="ghost-btn compact-btn" onClick={() => { setActiveRiderId(rider.id); setRole("rider"); setView("map"); openTripDrawer(); }}>Open</button>
+                <button className="ghost-btn compact-btn danger-text" onClick={() => setConfirm({
+                  title: "Remove rider?",
+                  message: `${rider.name} and all of their trips, payouts and events will be permanently removed. This cannot be undone.`,
+                  confirmLabel: "Remove rider",
+                  onConfirm: () => { void mutate(() => api(`/api/riders/${encodeURIComponent(rider.id)}`, { method: "DELETE" }), "Rider removed"); },
+                })}>Remove</button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </Panel>
+    </>
+  );
+
+  const customersPanel = (
+    <Panel title="Contracted customers" subtitle="Clients riders can select, with their own pricing plan" badge={customers.length}>
+      <div className="form-grid compact" style={{ marginBottom: 12 }}>
+        <label>Customer name<input value={newCustomer.name} onChange={(e) => setNewCustomer({ ...newCustomer, name: e.target.value })} placeholder="Business or person" /></label>
+        <label>Phone (optional)<input value={newCustomer.phone} onChange={(e) => setNewCustomer({ ...newCustomer, phone: e.target.value })} placeholder="+254..." /></label>
+        <label>Pricing plan
+          <select value={newCustomer.planId} onChange={(e) => setNewCustomer({ ...newCustomer, planId: e.target.value })}>
+            <option value="">Overall / zone pricing</option>
+            {plans.map((p) => <option key={p.id} value={p.id}>{p.name}{p.kind === "fixed" ? " (fixed)" : ""}</option>)}
+          </select>
+        </label>
+      </div>
+      <button className="primary compact-btn" disabled={busy || !newCustomer.name.trim()} onClick={() => void mutate(() => api("/api/customers", { method: "POST", body: JSON.stringify(newCustomer) }).then(() => setNewCustomer({ name: "", phone: "", planId: "" })), "Customer saved")}>Add customer</button>
+      <div className="list" style={{ marginTop: 14 }}>
+        {customers.length === 0 ? <p className="hint">No saved customers yet.</p> : customers.map((c) => {
+          const cPlan = plans.find((p) => p.id === c.plan_id);
+          return (
+            <div className="list-row" key={c.id}>
+              <div className="list-main">
+                <strong>{c.name}</strong>
+                <small>{c.phone || "No phone"}{c.note ? ` · ${c.note}` : ""}</small>
+                <small className="muted">Plan: {cPlan ? `${cPlan.name}${cPlan.kind === "fixed" ? " (fixed)" : ""}` : "Overall / zone pricing"}</small>
+              </div>
+              <div className="list-actions">
+                <select className="plan-select" value={c.plan_id ?? ""} aria-label={`Pricing plan for ${c.name}`} onChange={(e) => void mutate(() => api(`/api/customers/${encodeURIComponent(c.id)}`, { method: "POST", body: JSON.stringify({ planId: e.target.value }) }), "Customer plan updated")}>
+                  <option value="">Overall / zone</option>
+                  {plans.map((p) => <option key={p.id} value={p.id}>{p.name}{p.kind === "fixed" ? " (fixed)" : ""}</option>)}
+                </select>
+                <button className="ghost-btn compact-btn danger-text" onClick={() => setConfirm({
+                  title: "Remove customer?",
+                  message: `${c.name} will be removed from the customer list. Riders will no longer be able to select them.`,
+                  confirmLabel: "Remove customer",
+                  onConfirm: () => { void mutate(() => api(`/api/customers/${encodeURIComponent(c.id)}`, { method: "DELETE" }), "Customer removed"); },
+                })}>Remove</button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </Panel>
+  );
+
+  const pricingPanel = (
+    <>
+      <Panel title="Overall pricing" subtitle="Default fares when a trip has no selected plan or zone">
+        <div className="form-grid compact">
+          <label>Base fare (KES)<input type="number" value={overallForm.baseFare} onChange={(e) => setOverallForm({ ...overallForm, baseFare: e.target.value })} /></label>
+          <label>Per km (KES)<input type="number" value={overallForm.perKm} onChange={(e) => setOverallForm({ ...overallForm, perKm: e.target.value })} /></label>
+          <label>Minimum fare (KES)<input type="number" value={overallForm.minFare} onChange={(e) => setOverallForm({ ...overallForm, minFare: e.target.value })} /></label>
+          <label>Multiplier<input type="number" step="0.05" value={overallForm.multiplier} onChange={(e) => setOverallForm({ ...overallForm, multiplier: e.target.value })} /></label>
+        </div>
+        <button className="primary compact-btn" style={{ marginTop: 12 }} disabled={busy}
+          onClick={() => void mutate(() => api("/api/pricing/overall", { method: "POST", body: JSON.stringify({
+            baseFare: Number(overallForm.baseFare), perKm: Number(overallForm.perKm),
+            minFare: Number(overallForm.minFare), multiplier: Number(overallForm.multiplier),
+          }) }), "Overall pricing saved")}>
+          Save overall plan
+        </button>
+        <p className="hint">Preview: {fmtMoney(Number(overallForm.baseFare) || 0)} + {fmtMoney(Number(overallForm.perKm) || 0)} per km, minimum {fmtMoney(Number(overallForm.minFare) || 0)}, ×{overallForm.multiplier || 1}.</p>
+      </Panel>
+
+      <Panel title="General pricing plans" subtitle="Selectable when logging a trip or assigned to a contracted customer" badge={plans.length}>
+        <div className="form-grid compact">
+          <label>Plan name<input value={planForm.name} onChange={(e) => setPlanForm({ ...planForm, name: e.target.value })} placeholder="e.g. Airport express" /></label>
+          <label>Plan type
+            <select value={planForm.kind} onChange={(e) => setPlanForm({ ...planForm, kind: e.target.value as "full" | "fixed" })}>
+              <option value="full">Full configuration</option>
+              <option value="fixed">Fixed rate</option>
+            </select>
+          </label>
+          {planForm.kind === "fixed" ? (
+            <label>Fixed rate (KES)<input type="number" value={planForm.fixedRate} onChange={(e) => setPlanForm({ ...planForm, fixedRate: e.target.value })} /></label>
+          ) : (
+            <>
+              <label>Base fare (KES)<input type="number" value={planForm.baseFare} onChange={(e) => setPlanForm({ ...planForm, baseFare: e.target.value })} /></label>
+              <label>Per km (KES)<input type="number" value={planForm.perKm} onChange={(e) => setPlanForm({ ...planForm, perKm: e.target.value })} /></label>
+              <label>Minimum fare (KES)<input type="number" value={planForm.minFare} onChange={(e) => setPlanForm({ ...planForm, minFare: e.target.value })} /></label>
+              <label>Multiplier<input type="number" step="0.05" value={planForm.multiplier} onChange={(e) => setPlanForm({ ...planForm, multiplier: e.target.value })} /></label>
+            </>
+          )}
+        </div>
+        <div className="row">
+          <button className="primary compact-btn" disabled={busy || !planForm.name.trim()}
+            onClick={() => void mutate(() => api("/api/pricing/plans", { method: "POST", body: JSON.stringify({ id: planEditId ?? undefined, ...planForm }) }).then(resetPlanForm), planEditId ? "Plan updated" : "Plan created")}>
+            {planEditId ? "Update plan" : "Add plan"}
+          </button>
+          {planEditId && <button className="ghost-btn compact-btn" onClick={resetPlanForm}>Cancel edit</button>}
+        </div>
+
+        <div className="list" style={{ marginTop: 14 }}>
+          {plans.length === 0 ? <p className="hint">No general plans yet.</p> : plans.map((plan) => (
+            <div className="list-row" key={plan.id}>
+              <div className="list-main">
+                <strong>{plan.name}</strong>
+                <small>{plan.kind === "fixed"
+                  ? `Fixed ${fmtMoney(plan.fixedRate)} per trip`
+                  : `${fmtMoney(plan.baseFare)} + ${fmtMoney(plan.perKm)}/km · min ${fmtMoney(plan.minFare)} · ×${plan.multiplier}`}</small>
+              </div>
+              <div className="list-actions">
+                <button className="ghost-btn compact-btn" onClick={() => editPlan(plan)}>Edit</button>
+                <button className="ghost-btn compact-btn danger-text" onClick={() => setConfirm({
+                  title: "Remove plan?",
+                  message: `${plan.name} will be deleted. Customers assigned to it will fall back to overall/zone pricing.`,
+                  confirmLabel: "Remove plan",
+                  onConfirm: () => { void mutate(() => api(`/api/pricing/plans/${encodeURIComponent(plan.id ?? "")}`, { method: "DELETE" }), "Plan removed"); },
+                })}>Remove</button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </Panel>
+    </>
+  );
+
   const ridersView = (
     <section className="view view-page">
-      <div className="page-head compact">
-        <div>
-          <p className="eyebrow">Manager</p>
-          <h1>Riders</h1>
-        </div>
-        <div className="head-stats">
-          <span className="mini-stat"><strong>{verifiedCount}</strong> verified</span>
-          <span className="mini-stat"><strong>{pendingKycCount}</strong> pending</span>
-        </div>
+      <div className="sub-tabs" role="tablist" aria-label="Manage section">
+        {([["riders", "Riders"], ["customers", "Customers"], ["pricing", "Pricing"]] as [FleetTab, string][]).map(([id, label]) => (
+          <button key={id} role="tab" aria-selected={fleetTab === id} className={fleetTab === id ? "active" : ""} onClick={() => setFleetTab(id)}>{label}</button>
+        ))}
       </div>
 
-      <div className="page-scroll">
-        <div className="panel-grid">
-          <Panel title="Add rider" subtitle="Creates the rider and starts KYC review">
-            <div className="form-grid compact">
-              <label>Name<input value={newRider.name} onChange={(e) => setNewRider({ ...newRider, name: e.target.value })} placeholder="Full name" /></label>
-              <label>Phone<input value={newRider.phone} onChange={(e) => setNewRider({ ...newRider, phone: e.target.value })} placeholder="+254..." /></label>
-              <label>ID number<input value={newRider.id_number} onChange={(e) => setNewRider({ ...newRider, id_number: e.target.value })} /></label>
-              <label>License<input value={newRider.license_number} onChange={(e) => setNewRider({ ...newRider, license_number: e.target.value })} /></label>
-            </div>
-            <div className="row">
-              <button className={pickTarget === "rider" ? "active" : ""} onClick={() => { setView("map"); setPickTarget("rider"); setZoneOpen(false); setTripOpen(false); }}>
-                {pickTarget === "rider" ? "Picking on map…" : (newRider.lat ? "Location pinned" : "Pin location on map")}
-              </button>
-              <button className="primary" disabled={busy || !newRider.name.trim() || !newRider.phone.trim()}
-                onClick={() => void mutate(() => api("/api/riders", { method: "POST", body: JSON.stringify({ ...newRider, lat: newRider.lat ? Number(newRider.lat) : null, lng: newRider.lng ? Number(newRider.lng) : null }) }).then(() => setNewRider({ name: "", phone: "", id_number: "", license_number: "", lat: "", lng: "" })), "Rider added")}>
-                Add rider
-              </button>
-            </div>
-            {newRider.lat && <p className="hint">Pinned: {Number(newRider.lat).toFixed(4)}, {Number(newRider.lng).toFixed(4)}</p>}
-          </Panel>
-
-          <Panel title="Fleet" badge={riders.length}>
-            <div className="list">
-              {riders.map((rider) => (
-                <div className="list-row" key={rider.id}>
-                  <span className="avatar-sm" style={{ background: rider.color }}>{rider.name.slice(0, 1)}</span>
-                  <div className="list-main">
-                    <strong>{rider.name}</strong>
-                    <small>{rider.phone} · {rider.license_number || "No license"}</small>
-                  </div>
-                  <div className="list-actions">
-                    <span className={`status-pill ${rider.kyc_status}`}>{rider.kyc_status}</span>
-                    <button className="ghost-btn compact-btn" onClick={() => { setActiveRiderId(rider.id); setRole("rider"); setView("map"); openTripDrawer(); }}>Open</button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </Panel>
-        </div>
-
-        <Panel title="Contracted customers" subtitle="Saved clients riders can pick when logging trips" badge={customers.length}>
-          <div className="form-grid compact" style={{ marginBottom: 12 }}>
-            <label>Customer name<input value={newCustomer.name} onChange={(e) => setNewCustomer({ ...newCustomer, name: e.target.value })} placeholder="Business or person" /></label>
-            <label>Phone (optional)<input value={newCustomer.phone} onChange={(e) => setNewCustomer({ ...newCustomer, phone: e.target.value })} placeholder="+254..." /></label>
-          </div>
-          <button className="primary compact-btn" disabled={busy || !newCustomer.name.trim()} onClick={() => void mutate(() => api("/api/customers", { method: "POST", body: JSON.stringify(newCustomer) }).then(() => setNewCustomer({ name: "", phone: "" })), "Customer saved")}>Add customer</button>
-          <div className="list" style={{ marginTop: 14 }}>
-            {customers.length === 0 ? <p className="hint">No saved customers yet.</p> : customers.map((c) => (
-              <div className="list-row" key={c.id}>
-                <div className="list-main">
-                  <strong>{c.name}</strong>
-                  <small>{c.phone || "No phone"}{c.note ? ` · ${c.note}` : ""}</small>
-                </div>
-                <div className="list-actions">
-                  <button className="ghost-btn compact-btn" onClick={() => void mutate(() => api(`/api/customers/${encodeURIComponent(c.id)}`, { method: "DELETE" }), "Customer removed")}>Remove</button>
-                </div>
-              </div>
-            ))}
-          </div>
-        </Panel>
+      <div className="page-scroll fleet-scroll">
+        {fleetTab === "riders" && ridersPanel}
+        {fleetTab === "customers" && customersPanel}
+        {fleetTab === "pricing" && pricingPanel}
       </div>
     </section>
   );
@@ -902,20 +1157,55 @@ export default function App() {
         {role === "rider" && <button className="primary compact-btn" onClick={openTripDrawer}>New trip</button>}
       </div>
 
-      <div className="page-scroll">
-        <div className="metrics-grid">
-          <MetricCard label="Trips" value={String(metrics?.rideCount ?? 0)} tone="ink" />
-          <MetricCard label="Distance" value={fmtKm(metrics?.totalDistanceKm ?? 0)} tone="green" />
-          <MetricCard label="Avg fare" value={fmtMoney(metrics?.avgFare ?? 0)} tone="ink" />
-          <MetricCard label="Avg duration" value={`${avgDuration} min`} tone="ink" />
-          {role === "manager" && <MetricCard label="Authorized payouts" value={fmtMoney(authorizedTotal)} tone="green" />}
-          {role === "manager" && <MetricCard label="Pending payouts" value={fmtMoney(pendingPayoutAmount)} tone="warn" />}
-          {role === "manager" && <MetricCard label="Verified riders" value={`${verifiedCount}/${riders.length}`} tone="ink" />}
-          {role === "manager" && <MetricCard label="Top zone" value={topZone} tone="ink" small />}
+      <div className="page-scroll trip-scroll">
+        <Panel title={detailRide ? "Latest trip" : "Trip details"} subtitle={detailRide ? `${detailRide.client} · ${shortId(detailRide.id)}` : "Your most recent trip shows here"}>
+          {!detailRide ? (
+            <p className="hint">Log a trip to see its fare and payout details here.</p>
+          ) : (
+            <div className="detail-card">
+              <div className="detail-grid">
+                <div><small>Client</small><strong>{detailRide.client}</strong></div>
+                <div><small>Fare</small><strong>{fmtMoney(detailRide.estimated_fare)}</strong></div>
+                <div><small>Route</small><strong>{detailRide.origin_label ?? "Origin"} → {detailRide.destination_label ?? "Destination"}</strong></div>
+                <div><small>Payout</small><strong><span className={`status-pill ${detailRide.payout_status}`}>{detailRide.payout_status}</span></strong></div>
+              </div>
+              <div className="detail-divider" />
+              {detailPayment ? (
+                <div className="detail-grid">
+                  <div><small>Authorized amount</small><strong>{fmtMoney(detailPayment.amount)}</strong></div>
+                  <div><small>Authorized by</small><strong>{detailPayment.authorized_by ?? "manager"}</strong></div>
+                  <div><small>Authorized at</small><strong>{fmtWhen(detailPayment.created_at)}</strong></div>
+                  <div><small>Reference</small><strong className="mono">{shortId(detailPayment.run_id)}</strong></div>
+                </div>
+              ) : (
+                <div className="detail-empty">
+                  <p className="hint">{role === "manager" ? "No payout authorized for this trip yet." : "Payout not authorized yet. You'll see the details here as soon as the manager approves it."}</p>
+                  {role === "manager" && detailRide.payout_status === "unpaid" && (
+                    <button className="primary compact-btn" disabled={busy} onClick={() => void mutate(() => api("/api/payouts/start", { method: "POST", body: JSON.stringify({ rideId: detailRide.id }) }), "Payout sent for approval")}>Request payout</button>
+                  )}
+                  {role === "manager" && detailRide.payout_status === "pending" && (
+                    <p className="hint">This payout is waiting for manager approval in the Queue.</p>
+                  )}
+                </div>
+              )}
+              <div className="detail-actions">
+                <button className="ghost-btn compact-btn" onClick={() => { setSelectedRideId(detailRide.id); setView("map"); }}>Show on map</button>
+              </div>
+            </div>
+          )}
+        </Panel>
+
+        <div className="metrics-grid compact-metrics">
+          <MetricCard label="Trips" value={String(metrics?.rideCount ?? 0)} tone="ink" small />
+          <MetricCard label="Distance" value={fmtKm(metrics?.totalDistanceKm ?? 0)} tone="green" small />
+          <MetricCard label="Avg fare" value={fmtMoney(metrics?.avgFare ?? 0)} tone="ink" small />
+          <MetricCard label="Avg duration" value={`${avgDuration} min`} tone="ink" small />
+          {role === "manager" && <MetricCard label="Authorized payouts" value={fmtMoney(authorizedTotal)} tone="green" small />}
+          {role === "manager" && <MetricCard label="Pending payouts" value={fmtMoney(pendingPayoutAmount)} tone="warn" small />}
         </div>
 
         <Panel title={role === "manager" ? "All trips" : "Trip history"} badge={visibleRides.length} subtitle="Select a trip to inspect payout details">
-          <div className="trip-table">
+          <div className="trip-table compact-trips">
             {visibleRides.length === 0 ? <p className="hint">No trips yet.</p> : visibleRides.map((ride) => {
               const rider = riders.find((r) => r.id === ride.rider_id);
               return (
@@ -930,6 +1220,7 @@ export default function App() {
                       <span>{rider?.name ?? "Rider"}</span>
                       <span>{ride.distance_km} km</span>
                       <span>{ride.duration_min} min</span>
+                      {ride.pricing_plan_name && <span>{ride.pricing_plan_name}</span>}
                       <span>{fmtWhen(ride.created_at)}</span>
                     </div>
                   </div>
@@ -940,71 +1231,33 @@ export default function App() {
           </div>
         </Panel>
 
-        <div className="panel-grid" style={{ marginTop: 14 }}>
-          <Panel title="Payout details" subtitle={detailRide ? `${detailRide.client} · ${shortId(detailRide.id)}` : "Select a trip to inspect payout"}>
-            {!detailRide ? (
-              <p className="hint">Pick a trip from the list to see fare, payout status, and authorization details.</p>
-            ) : (
-              <div className="detail-card">
-                <div className="detail-grid">
-                  <div><small>Client</small><strong>{detailRide.client}</strong></div>
-                  <div><small>Rider</small><strong>{riders.find((r) => r.id === detailRide.rider_id)?.name ?? detailRide.rider_id}</strong></div>
-                  <div><small>Route</small><strong>{detailRide.origin_label ?? "Origin"} → {detailRide.destination_label ?? "Destination"}</strong></div>
-                  <div><small>Reason</small><strong>{detailRide.reason}</strong></div>
-                  <div><small>Distance</small><strong>{detailRide.distance_km} km</strong></div>
-                  <div><small>Duration</small><strong>{detailRide.duration_min} min</strong></div>
-                  <div><small>Fare</small><strong>{fmtMoney(detailRide.estimated_fare)}</strong></div>
-                  <div><small>Payout status</small><strong><span className={`status-pill ${detailRide.payout_status}`}>{detailRide.payout_status}</span></strong></div>
-                </div>
-                <div className="detail-divider" />
-                {detailPayment ? (
-                  <div className="detail-grid">
-                    <div><small>Authorized amount</small><strong>{fmtMoney(detailPayment.amount)}</strong></div>
-                    <div><small>Authorized by</small><strong>{detailPayment.authorized_by ?? "manager"}</strong></div>
-                    <div><small>Authorized at</small><strong>{fmtWhen(detailPayment.created_at)}</strong></div>
-                    <div><small>Reference</small><strong className="mono">{shortId(detailPayment.run_id)}</strong></div>
-                  </div>
-                ) : (
-                  <div className="detail-empty">
-                    <p className="hint">No payout has been authorized for this trip yet.</p>
-                    {role === "manager" && detailRide.payout_status === "unpaid" && (
-                      <button className="primary compact-btn" disabled={busy} onClick={() => void mutate(() => api("/api/payouts/start", { method: "POST", body: JSON.stringify({ rideId: detailRide.id }) }), "Payout sent for approval")}>Request payout</button>
-                    )}
-                    {role === "manager" && detailRide.payout_status === "pending" && (
-                      <p className="hint">This payout is waiting for manager approval in the Queue.</p>
-                    )}
-                  </div>
-                )}
-                <div className="detail-actions">
-                  <button className="ghost-btn compact-btn" onClick={() => { setSelectedRideId(detailRide.id); setView("map"); }}>Show on map</button>
-                </div>
-              </div>
-            )}
-          </Panel>
-
         {role === "manager" && (
-          <Panel title="Payout history" badge={payments.length} subtitle="Authorized payouts">
-            <div className="list scroll-list">
+          <Panel title="Authorized payouts" badge={payments.length} subtitle="Complete payout history">
+            <div className="trip-table">
               {payments.length === 0 ? <p className="hint">No payouts authorized yet.</p> : payments.map((p) => {
                 const ride = rides.find((r) => r.id === p.ride_id);
                 const rider = riders.find((r) => r.id === ride?.rider_id);
                 return (
-                  <button className="list-row clickable" key={p.ride_id} onClick={() => setDetailRideId(p.ride_id)}>
-                    <div className="list-main">
-                      <strong>{fmtMoney(p.amount)} <span className="muted">· {rider?.name ?? "Rider"}</span></strong>
-                      <small>{ride ? `${ride.client} · ${ride.origin_label ?? "Origin"} → ${ride.destination_label ?? "Destination"}` : `Ride ${shortId(p.ride_id)}`}</small>
-                      <small className="muted">By {p.authorized_by ?? "manager"} · {fmtWhen(p.created_at)} · Ref {shortId(p.run_id)}</small>
+                  <button className={`trip-row ${detailRideId === p.ride_id ? "selected" : ""}`} key={p.ride_id} onClick={() => setDetailRideId(p.ride_id)}>
+                    <div className="trip-row-main">
+                      <div className="trip-row-top">
+                        <strong>{fmtMoney(p.amount)}</strong>
+                        <span className="trip-fare">{rider?.name ?? "Rider"}</span>
+                      </div>
+                      <div className="trip-route">{ride ? `${ride.client} · ${ride.origin_label ?? "Origin"} → ${ride.destination_label ?? "Destination"}` : `Ride ${shortId(p.ride_id)}`}</div>
+                      <div className="trip-meta">
+                        <span>By {p.authorized_by ?? "manager"}</span>
+                        <span>{fmtWhen(p.created_at)}</span>
+                        <span>Ref {shortId(p.run_id)}</span>
+                      </div>
                     </div>
-                    <div className="list-actions end">
-                      <span className="status-pill authorized">authorized</span>
-                    </div>
+                    <span className="status-pill authorized">authorized</span>
                   </button>
                 );
               })}
             </div>
           </Panel>
         )}
-        </div>
       </div>
     </section>
   );
@@ -1086,6 +1339,19 @@ export default function App() {
         )}
       </main>
 
+      {confirm && (
+        <div className="modal-backdrop" role="presentation" onClick={() => setConfirm(null)}>
+          <div className="modal-card" role="dialog" aria-modal="true" aria-label={confirm.title} onClick={(e) => e.stopPropagation()}>
+            <strong>{confirm.title}</strong>
+            <p>{confirm.message}</p>
+            <div className="modal-actions">
+              <button className="ghost-btn compact-btn" onClick={() => setConfirm(null)}>Cancel</button>
+              <button className="primary compact-btn danger-btn" onClick={() => { const action = confirm.onConfirm; setConfirm(null); action(); }}>{confirm.confirmLabel ?? "Confirm"}</button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <nav className="bottom-nav" aria-label="Main navigation">
         {nav.map((item) => (
           <button key={item.id} className={view === item.id ? "active" : ""} onClick={() => { setView(item.id); if (item.id !== "map") { setPickTarget("none"); } }} aria-current={view === item.id ? "page" : undefined}>
@@ -1128,6 +1394,16 @@ function PinIcon() {
     <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
       <path d="M12 21s-6-5.4-6-10a6 6 0 1 1 12 0c0 4.6-6 10-6 10Z" />
       <circle cx="12" cy="11" r="2.5" />
+    </svg>
+  );
+}
+
+function CrosshairIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+      <circle cx="12" cy="12" r="7" />
+      <circle cx="12" cy="12" r="2" />
+      <path d="M12 2v3M12 19v3M2 12h3M19 12h3" />
     </svg>
   );
 }

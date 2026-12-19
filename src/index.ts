@@ -3,19 +3,26 @@ import os from "node:os";
 import appHtml from "./index.html";
 import {
   deleteCustomer,
+  deletePricingPlan,
+  deleteRider,
   deleteZone,
+  getOverallPricing,
   getPayment,
   getRide,
   insertCustomer,
+  insertPricingPlan,
   insertRider,
   insertZone,
   listCustomers,
   listPayments,
+  listPricingPlans,
   listRideEvents,
   listRiders,
   listRides,
   listZones,
   metricsSummary,
+  setCustomerPlan,
+  setOverallPricing,
   setRiderLocation,
 } from "./lib/db";
 import type { LngLat } from "./lib/geo";
@@ -102,13 +109,75 @@ const NAIROBI_PLACES: Array<{ name: string; area: string; lng: number; lat: numb
   { name: "Muthaiga", area: "Muthaiga", lng: 36.8338, lat: -1.2547 },
 ];
 
-function searchPlaces(query: string) {
-  const q = query.trim().toLowerCase();
-  if (!q) return NAIROBI_PLACES.slice(0, 8);
-  return NAIROBI_PLACES.filter((p) => {
-    const hay = `${p.name} ${p.area}`.toLowerCase();
-    return hay.includes(q);
-  }).slice(0, 8);
+type Place = { name: string; area: string; lng: number; lat: number };
+const placeCache = new Map<string, { at: number; places: Place[] }>();
+
+function localPlaces(query: string): Place[] {
+  const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return NAIROBI_PLACES.slice(0, 8);
+  return NAIROBI_PLACES
+    .map((place) => {
+      const name = place.name.toLowerCase();
+      const hay = `${name} ${place.area.toLowerCase()}`;
+      const score = tokens.reduce((total, token) => {
+        if (name.startsWith(token)) return total + 4;
+        if (name.includes(token)) return total + 2;
+        return hay.includes(token) ? total + 1 : total;
+      }, 0);
+      return { place, score };
+    })
+    .filter((entry) => entry.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 8)
+    .map((entry) => entry.place);
+}
+
+async function remotePlaces(query: string): Promise<Place[]> {
+  const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&limit=8&countrycodes=ke&accept-language=en&q=${encodeURIComponent(`${query}, Nairobi, Kenya`)}`;
+  const res = await fetch(url, {
+    headers: { "User-Agent": "DispatchDesk/1.0 (Nairobi bike dispatch)" },
+    signal: AbortSignal.timeout(2500),
+  });
+  if (!res.ok) return [];
+  const rows = (await res.json()) as Array<{
+    name?: string;
+    display_name?: string;
+    lat?: string;
+    lon?: string;
+    address?: Record<string, string>;
+  }>;
+  return rows
+    .map((row) => {
+      const address = row.address ?? {};
+      const area = address.suburb ?? address.neighbourhood ?? address.city_district
+        ?? address.quarter ?? address.village ?? address.town ?? address.county ?? "Nairobi";
+      const name = row.name?.trim() || row.display_name?.split(",")[0]?.trim() || query;
+      const lng = Number(row.lon);
+      const lat = Number(row.lat);
+      return { name, area, lng, lat };
+    })
+    .filter((place) => Number.isFinite(place.lng) && Number.isFinite(place.lat));
+}
+
+async function searchPlaces(query: string): Promise<Place[]> {
+  const q = query.trim();
+  if (!q) return localPlaces("");
+  const local = localPlaces(q);
+  if (q.length < 3 || local.length >= 3) return local;
+
+  const key = q.toLowerCase();
+  const cached = placeCache.get(key);
+  if (cached && Date.now() - cached.at < 5 * 60_000) return cached.places;
+
+  try {
+    const remote = await remotePlaces(q);
+    const seen = new Set(remote.map((p) => `${p.name.toLowerCase()}|${p.area.toLowerCase()}`));
+    const places = [...remote, ...local.filter((p) => !seen.has(`${p.name.toLowerCase()}|${p.area.toLowerCase()}`))].slice(0, 8);
+    placeCache.set(key, { at: Date.now(), places });
+    return places;
+  } catch {
+    return local;
+  }
 }
 
 function bootstrap() {
@@ -118,6 +187,7 @@ function bootstrap() {
     rides: listRides(200),
     payments: listPayments(200),
     customers: listCustomers(),
+    pricing: { overall: getOverallPricing(), plans: listPricingPlans() },
     events: listRideEvents(undefined, 200),
     approvals: listPendingApprovals(),
     runs: listRecentRuns(),
@@ -164,8 +234,49 @@ server = Bun.serve({
     "/api/bootstrap": () => json(bootstrap()),
     "/api/health": () => json({ ok: true, db: process.env.DISPATCH_DB ?? "data/dispatch.db" }),
     "/api/trace/:runId": (req) => json(getRunTrace(req.params.runId)),
-    "/api/places": (req) => json({ ok: true, places: searchPlaces(new URL(req.url).searchParams.get("q") ?? "") }),
+    "/api/places": async (req) => json({ ok: true, places: await searchPlaces(new URL(req.url).searchParams.get("q") ?? "") }),
     "/api/payments": () => json({ ok: true, payments: listPayments(200) }),
+    "/api/pricing": () => json({ ok: true, overall: getOverallPricing(), plans: listPricingPlans() }),
+    "/api/pricing/overall": async (req) => {
+      try {
+        const input = await body(req);
+        const overall = setOverallPricing({
+          baseFare: Number(input.baseFare),
+          perKm: Number(input.perKm),
+          minFare: Number(input.minFare),
+          multiplier: Number(input.multiplier),
+        });
+        return changed({ ok: true, overall });
+      } catch (error) {
+        return fail(error instanceof Error ? error.message : String(error));
+      }
+    },
+    "/api/pricing/plans": {
+      GET: () => json({ ok: true, plans: listPricingPlans() }),
+      POST: async (req) => {
+        try {
+          const input = await body(req);
+          const name = String(input.name ?? "").trim();
+          if (!name) return fail("name is required");
+          const plan = insertPricingPlan({
+            id: input.id ? String(input.id) : undefined,
+            name,
+            kind: input.kind === "fixed" ? "fixed" : "full",
+            fixedRate: Number(input.fixedRate ?? 0),
+            baseFare: Number(input.baseFare ?? 80),
+            perKm: Number(input.perKm ?? 35),
+            minFare: Number(input.minFare ?? 120),
+            multiplier: Number(input.multiplier ?? 1),
+          });
+          return changed({ ok: true, plan }, 201);
+        } catch (error) {
+          return fail(error instanceof Error ? error.message : String(error));
+        }
+      },
+    },
+    "/api/pricing/plans/:id": {
+      DELETE: (req) => changed({ ok: deletePricingPlan(req.params.id) }),
+    },
     "/api/customers": {
       GET: () => json({ ok: true, customers: listCustomers() }),
       POST: async (req) => {
@@ -173,7 +284,12 @@ server = Bun.serve({
           const input = await body(req);
           const name = String(input.name ?? "").trim();
           if (!name) return fail("name is required");
-          const customer = insertCustomer({ name, phone: input.phone ? String(input.phone) : null, note: input.note ? String(input.note) : null });
+          const customer = insertCustomer({
+            name,
+            phone: input.phone ? String(input.phone) : null,
+            note: input.note ? String(input.note) : null,
+            planId: input.planId ? String(input.planId) : null,
+          });
           return changed({ ok: true, customer }, 201);
         } catch (error) {
           return fail(error instanceof Error ? error.message : String(error));
@@ -181,6 +297,16 @@ server = Bun.serve({
       },
     },
     "/api/customers/:id": {
+      POST: async (req) => {
+        try {
+          const input = await body(req);
+          const customer = setCustomerPlan(req.params.id, input.planId ? String(input.planId) : null);
+          if (!customer) return fail("Customer not found", 404);
+          return changed({ ok: true, customer });
+        } catch (error) {
+          return fail(error instanceof Error ? error.message : String(error));
+        }
+      },
       DELETE: (req) => changed({ ok: deleteCustomer(req.params.id) }),
     },
     "/api/riders": {
@@ -219,6 +345,9 @@ server = Bun.serve({
           return fail(error instanceof Error ? error.message : String(error));
         }
       },
+    },
+    "/api/riders/:id": {
+      DELETE: (req) => changed({ ok: deleteRider(req.params.id) }),
     },
     "/api/riders/:id/location": async (req) => {
       try {
@@ -317,6 +446,7 @@ server = Bun.serve({
             originLabel: input.originLabel ? String(input.originLabel) : undefined,
             destinationLabel: input.destinationLabel ? String(input.destinationLabel) : undefined,
             durationMin: input.durationMin == null ? undefined : Number(input.durationMin),
+            planId: input.planId ? String(input.planId) : null,
           });
           return changed({ ok: true, result, ride: getRide(rideId) }, 201);
         } catch (error) {

@@ -7,6 +7,23 @@ export type ZonePricing = {
   multiplier: number;
 };
 
+/** A reusable plan. `fixed` ignores distance/zones; `full` uses the configured formula. */
+export type PricingPlan = ZonePricing & {
+  id?: string;
+  name?: string;
+  kind: "full" | "fixed";
+  fixedRate: number;
+};
+
+export const DEFAULT_PRICING: PricingPlan = {
+  kind: "full",
+  fixedRate: 0,
+  baseFare: 80,
+  perKm: 35,
+  minFare: 120,
+  multiplier: 1,
+};
+
 export type ZoneRecord = {
   id: string;
   name: string;
@@ -77,39 +94,59 @@ export function computeRideMetrics({
   destination,
   zones,
   durationMin,
+  plan,
+  defaultPlan,
 }: {
   origin: LngLat;
   destination: LngLat;
   zones: Zone[];
   durationMin?: number;
+  /** Explicitly selected plan (contract or general plan) overrides zone pricing. */
+  plan?: PricingPlan | null;
+  /** Overall plan used outside zones when no plan is selected. */
+  defaultPlan?: PricingPlan | null;
 }): RideMetrics {
   const distanceKm = Number(haversineKm(origin, destination).toFixed(2));
   const originZone = zones.find((zone) => pointInPolygon(origin, zone.polygon)) ?? null;
   const destinationZone =
     zones.find((zone) => pointInPolygon(destination, zone.polygon)) ?? null;
-  const multiplier = Math.max(
-    originZone?.pricing.multiplier ?? 1,
-    destinationZone?.pricing.multiplier ?? 1,
-  );
-  const base = originZone?.pricing ?? destinationZone?.pricing ?? {
-    baseFare: 80,
-    perKm: 35,
-    minFare: 120,
-    multiplier: 1,
-  };
-  const estimatedFare = Math.max(
-    base.minFare,
-    Math.round(base.baseFare + distanceKm * base.perKm * multiplier),
-  );
-
-  return {
+  const common = {
     distanceKm,
     durationMin: durationMin ?? Math.max(4, Math.round(distanceKm * 3.4)),
     originZoneId: originZone?.id ?? null,
     destinationZoneId: destinationZone?.id ?? null,
     originZoneName: originZone?.name ?? null,
     destinationZoneName: destinationZone?.name ?? null,
+  };
+
+  if (plan?.kind === "fixed") {
+    return { ...common, multiplier: 1, estimatedFare: Math.max(0, Math.round(plan.fixedRate || 0)) };
+  }
+
+  if (plan) {
+    const multiplier = Number(plan.multiplier) || 1;
+    return {
+      ...common,
+      multiplier,
+      estimatedFare: Math.max(
+        plan.minFare,
+        Math.round(plan.baseFare + distanceKm * plan.perKm * multiplier),
+      ),
+    };
+  }
+
+  const fallback = defaultPlan ?? DEFAULT_PRICING;
+  const zonePricing = originZone?.pricing ?? destinationZone?.pricing ?? null;
+  const multiplier = zonePricing
+    ? Number(zonePricing.multiplier) || 1
+    : Number(fallback.multiplier) || 1;
+  const base = zonePricing ?? fallback;
+  return {
+    ...common,
     multiplier,
-    estimatedFare,
+    estimatedFare: Math.max(
+      base.minFare,
+      Math.round(base.baseFare + distanceKm * base.perKm * multiplier),
+    ),
   };
 }

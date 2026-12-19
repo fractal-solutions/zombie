@@ -8,7 +8,10 @@ import {
 } from "@fractal-solutions/qflow/durable";
 import { ReplaySafeNode } from "@fractal-solutions/qflow/side-effects";
 import {
+  findCustomerByName,
+  getOverallPricing,
   getPayment,
+  getPricingPlan,
   getRider,
   getRide,
   insertPayment,
@@ -133,6 +136,7 @@ type TripInput = {
   originLabel?: string;
   destinationLabel?: string;
   durationMin?: number;
+  planId?: string | null;
 };
 
 class LoadTripInputNode extends AsyncNodeAny {
@@ -162,19 +166,26 @@ class ComputeTripMetricsNode extends AsyncNodeAny {
   }
 
   async execAsync(input: TripInput) {
-    return computeRideMetrics({
+    const customer = findCustomerByName(input.client);
+    const planId = input.planId || customer?.plan_id || null;
+    const plan = planId ? getPricingPlan(planId) : null;
+    const metrics = computeRideMetrics({
       origin: input.origin,
       destination: input.destination,
       zones: listZones(),
       durationMin: input.durationMin,
+      plan,
+      defaultPlan: getOverallPricing(),
     });
+    return { metrics, plan, customer };
   }
 
   async postAsync(
     shared: Record<string, any>,
     input: TripInput,
-    metrics: RideMetrics,
+    result: { metrics: RideMetrics; plan: { id?: string; name?: string; kind: string } | null; customer: { name: string } | null },
   ) {
+    const { metrics, plan, customer } = result;
     shared.trip = {
       id: input.rideId,
       rider_id: input.riderId,
@@ -191,6 +202,9 @@ class ComputeTripMetricsNode extends AsyncNodeAny {
       origin_zone_id: metrics.originZoneId,
       destination_zone_id: metrics.destinationZoneId,
       estimated_fare: metrics.estimatedFare,
+      pricing_plan_id: plan?.id ?? null,
+      pricing_plan_name: plan?.name ?? (customer ? "Overall pricing" : null),
+      pricing_kind: plan?.kind ?? "full",
       status: "logged",
       payout_status: "unpaid",
       metrics,

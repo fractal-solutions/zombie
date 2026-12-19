@@ -7,6 +7,8 @@ import type { Ride, Rider as RiderRow } from "../lib/db";
 
 maplibregl.setWorkerUrl("/maplibre-gl-worker.mjs");
 
+export type MapLayers = { zones: boolean; rides: boolean; riders: boolean };
+
 export type MapViewProps = {
   zones: Zone[];
   riders: RiderRow[];
@@ -14,16 +16,23 @@ export type MapViewProps = {
   draftPolygon: LngLat[];
   selectedZoneId: string | null;
   zoneMode: boolean;
+  layers: MapLayers;
   onMapClick?: (coords: LngLat) => void;
   onDraftChange?: (polygon: LngLat[]) => void;
   onRiderMove?: (riderId: string, coords: LngLat) => void;
 };
 
-const circle = (radius: number, color: string) => [
-  "interpolate", ["linear"], ["zoom"],
-  10, radius * 0.6,
-  15, radius,
-] as any;
+const ZONE_LAYER_IDS = ["zone-fill", "zone-outline", "zone-label"];
+const RIDE_LAYER_IDS = ["ride-lines", "ride-origin", "ride-destination"];
+
+function applyLayerVisibility(map: MlMap, layers: MapLayers) {
+  for (const id of ZONE_LAYER_IDS) {
+    if (map.getLayer(id)) map.setLayoutProperty(id, "visibility", layers.zones ? "visible" : "none");
+  }
+  for (const id of RIDE_LAYER_IDS) {
+    if (map.getLayer(id)) map.setLayoutProperty(id, "visibility", layers.rides ? "visible" : "none");
+  }
+}
 
 export default function MapView({
   zones,
@@ -32,6 +41,7 @@ export default function MapView({
   draftPolygon,
   selectedZoneId,
   zoneMode,
+  layers,
   onMapClick,
   onDraftChange,
   onRiderMove,
@@ -44,6 +54,7 @@ export default function MapView({
   const ridesRef = useRef(rides);
   const selectedZoneIdRef = useRef(selectedZoneId);
   const zoneModeRef = useRef(zoneMode);
+  const layersRef = useRef(layers);
   const callbacksRef = useRef({ onMapClick, onDraftChange, onRiderMove });
 
   ridersRef.current = riders;
@@ -51,6 +62,7 @@ export default function MapView({
   ridesRef.current = rides;
   selectedZoneIdRef.current = selectedZoneId;
   zoneModeRef.current = zoneMode;
+  layersRef.current = layers;
   callbacksRef.current = { onMapClick, onDraftChange, onRiderMove };
 
   useEffect(() => {
@@ -159,6 +171,7 @@ export default function MapView({
         filter: ["==", "$type", "Point"],
         paint: { "circle-radius": 5, "circle-color": "#f97316" },
       });
+      applyLayerVisibility(map, layersRef.current);
       readyRef.current = true;
     });
 
@@ -173,7 +186,7 @@ export default function MapView({
     let moved: Record<string, maplibregl.Marker> = {};
     const syncMarkers = () => {
       const next: Record<string, maplibregl.Marker> = {};
-      for (const rider of ridersRef.current) {
+      if (layersRef.current.riders) for (const rider of ridersRef.current) {
         if (rider.lat == null || rider.lng == null) continue;
         const marker = moved[rider.id] ?? new maplibregl.Marker({
           color: rider.color,
@@ -238,6 +251,10 @@ export default function MapView({
   };
 
   useEffect(() => {
+    whenReady((map) => applyLayerVisibility(map, layers));
+  }, [layers]);
+
+  useEffect(() => {
     whenReady((map) => {
       const source = map.getSource("zones") as GeoJSONSource | undefined;
       source?.setData(zoneCollection(zones));
@@ -270,7 +287,7 @@ export default function MapView({
 
   useEffect(() => {
     markerSyncRef.current?.();
-  }, [riders]);
+  }, [riders, layers.riders]);
 
   useEffect(() => {
     const map = mapRef.current;
