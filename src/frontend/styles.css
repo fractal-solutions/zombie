@@ -451,11 +451,8 @@ select.plan-select {
 .fleet-scroll { gap: 12px; }
 
 /* Queue - action-first board */
-.queue-head {
-  flex: none; display: flex; align-items: flex-end; justify-content: space-between;
-  gap: 10px; padding: 14px 14px 10px;
-}
-.queue-head h1 { margin: 2px 0 0; font-size: 22px; font-weight: 850; letter-spacing: -0.03em; }
+.queue-head { flex: none; display: flex; justify-content: flex-end; padding: 10px 14px 4px; }
+.zones-actions { flex: none; display: flex; justify-content: flex-end; padding: 10px 14px 4px; }
 .queue-total {
   padding: 7px 12px; border-radius: 999px; background: #fff5e8;
   border: 1px solid #f0dcb5; color: #9b6a1f; font-size: 11px; font-weight: 800; white-space: nowrap;
@@ -545,7 +542,11 @@ select.plan-select {
 .trip-meta { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: 11px; color: var(--muted); font-weight: 600; }
 .trip-meta span { white-space: nowrap; }
 .trip-row .status-pill { flex: none; margin-top: 2px; }
-.trip-scroll { gap: 12px; }
+.trip-scroll { gap: 10px; }
+.trip-scroll .panel { border-radius: 16px; }
+.trip-scroll .panel-head { padding: 14px 14px 0; }
+.trip-scroll .panel-head h2 { font-size: 16px; }
+.trip-scroll .panel-body { padding: 12px 14px 14px; }
 
 /* Trip/payout record cards */
 .record-table .trip-row {
@@ -641,6 +642,23 @@ select.plan-select {
 /* Compact record lists */
 .record-table { display: flex; flex-direction: column; gap: 8px; max-height: min(48vh, 520px); overflow-y: auto; padding-right: 4px; }
 .record-table .trip-row .avatar-sm { width: 34px; height: 34px; border-radius: 11px; font-size: 13px; }
+.trip-records {
+  max-height: clamp(128px, calc(100dvh - 460px), 520px);
+  gap: 5px;
+  padding-right: 2px;
+}
+.trip-records .trip-row {
+  display: flex; flex-direction: row; align-items: center; gap: 8px;
+  min-height: 44px; padding: 6px 9px; border-radius: 11px;
+}
+.trip-records .trip-row-head { width: 100%; gap: 8px; }
+.trip-records .trip-row .avatar-sm { width: 30px; height: 30px; border-radius: 9px; font-size: 12px; }
+.trip-records .trip-row-name strong {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px;
+}
+.trip-records .trip-row-side { flex-direction: row; align-items: center; gap: 6px; }
+.trip-records .trip-row-side .trip-fare { font-size: 12px; }
+.trip-records .trip-row-side .status-pill { min-height: 22px; padding: 0 7px; font-size: 9px; }
 .trips-tabs button b { margin-left: 3px; font-size: 10px; opacity: 0.7; }
 
 .status-pill {

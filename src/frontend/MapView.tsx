@@ -55,6 +55,7 @@ export default function MapView({
   const selectedZoneIdRef = useRef(selectedZoneId);
   const zoneModeRef = useRef(zoneMode);
   const layersRef = useRef(layers);
+  const markerSyncRef = useRef<(() => void) | null>(null);
   const callbacksRef = useRef({ onMapClick, onDraftChange, onRiderMove });
 
   ridersRef.current = riders;
@@ -222,7 +223,6 @@ export default function MapView({
     };
   }, []);
 
-  const markerSyncRef = useRef<(() => void) | null>(null);
   const draftPolygonRef = useRef(draftPolygon);
   draftPolygonRef.current = draftPolygon;
 

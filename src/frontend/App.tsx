@@ -880,10 +880,6 @@ export default function App() {
   const queueView = (
     <section className="view view-page">
       <div className="queue-head">
-        <div>
-          <p className="eyebrow">Manager</p>
-          <h1>Queue</h1>
-        </div>
         <span className={`queue-total ${notifCount + unpaidRides.length ? "" : "clear"}`}>
           {notifCount + unpaidRides.length
             ? `${notifCount + unpaidRides.length} need${notifCount + unpaidRides.length === 1 ? "s" : ""} your action`
@@ -1167,11 +1163,7 @@ export default function App() {
 
   const zonesView = (
     <section className="view view-page">
-      <div className="page-head compact">
-        <div>
-          <p className="eyebrow">Manager</p>
-          <h1>Zones</h1>
-        </div>
+      <div className="zones-actions">
         <button className="primary compact-btn" onClick={openZoneDrawer}>Draw zone</button>
       </div>
       <div className="page-scroll">
@@ -1236,7 +1228,7 @@ export default function App() {
                     {(detailRider?.name ?? "?").slice(0, 1)}
                   </span>
                   <div>
-                    <small>Latest trip</small>
+                    <small>{detailRide.id === visibleRides[0]?.id ? "Latest trip" : "Selected trip"}</small>
                     <strong>{detailRider?.name ?? "Rider"}</strong>
                   </div>
                 </div>
@@ -1339,31 +1331,22 @@ export default function App() {
             </div>
           </Panel>
         ) : (
-          <Panel title={role === "manager" ? "All trips" : "Trip history"} badge={visibleRides.length} subtitle="Select a trip to inspect its payout">
-            <div className="record-table">
+          <Panel title={role === "manager" ? "All trips" : "Trip history"} badge={visibleRides.length} subtitle="Select a trip to view its route and payout">
+            <div className="record-table trip-records">
               {visibleRides.length === 0 ? <p className="hint">No trips yet.</p> : visibleRides.map((ride) => {
                 const rider = riders.find((r) => r.id === ride.rider_id);
                 const primary = role === "manager" ? (rider?.name ?? "Rider") : ride.client;
-                const secondary = role === "manager" ? ride.client : (rider?.name ?? "Rider");
                 return (
-                  <button className={`trip-row ${detailRideId === ride.id ? "selected" : ""}`} key={ride.id} onClick={() => setDetailRideId(detailRideId === ride.id ? null : ride.id)}>
+                  <button className={`trip-row ${detailRideId === ride.id ? "selected" : ""}`} key={ride.id} title={`${primary} · ${ride.origin_label ?? "Origin"} → ${ride.destination_label ?? "Destination"}`} aria-label={`${primary}, ${ride.origin_label ?? "Origin"} to ${ride.destination_label ?? "Destination"}, ${fmtMoney(ride.estimated_fare)}, ${ride.payout_status}`} aria-pressed={detailRideId === ride.id} onClick={() => setDetailRideId(ride.id)}>
                     <div className="trip-row-head">
                       <span className="avatar-sm" style={{ background: rider?.color ?? "#888" }}>{(rider?.name ?? "?").slice(0, 1)}</span>
                       <div className="trip-row-name">
-                        <strong>{primary}</strong>
-                        <small>{secondary}</small>
+                        <strong>{primary} · {ride.origin_label ?? "Origin"} → {ride.destination_label ?? "Destination"}</strong>
                       </div>
                       <div className="trip-row-side">
                         <span className="trip-fare">{fmtMoney(ride.estimated_fare)}</span>
                         <span className={`status-pill ${ride.payout_status}`}>{ride.payout_status}</span>
                       </div>
-                    </div>
-                    <div className="trip-route">{ride.origin_label ?? "Origin"} → {ride.destination_label ?? "Destination"}</div>
-                    <div className="trip-meta">
-                      <span>{ride.distance_km} km</span>
-                      <span>{ride.duration_min} min</span>
-                      {ride.pricing_plan_name && <span>{ride.pricing_plan_name}</span>}
-                      <span>{fmtWhen(ride.created_at)}</span>
                     </div>
                   </button>
                 );
