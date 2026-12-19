@@ -184,8 +184,8 @@ function bootstrap() {
   return {
     riders: listRiders(),
     zones: listZones(),
-    rides: listRides(200),
-    payments: listPayments(200),
+    rides: listRides(10000),
+    payments: listPayments(10000),
     customers: listCustomers(),
     pricing: { overall: getOverallPricing(), plans: listPricingPlans() },
     events: listRideEvents(undefined, 200),
@@ -460,7 +460,7 @@ server = Bun.serve({
         const rideId = String(input.rideId);
         const existing = getPayment(rideId);
         if (existing) return changed({ ok: true, alreadyAuthorized: true, payment: existing });
-        const result = await startPayout(rideId, input.by ? String(input.by) : "manager");
+        const result = await startPayout(rideId, input.requestedBy ? String(input.requestedBy) : "rider");
         return changed({ ok: true, result, payment: getPayment(rideId) }, 201);
       } catch (error) {
         return fail(error instanceof Error ? error.message : String(error));

@@ -48,6 +48,7 @@ type PickTarget = "none" | "origin" | "destination" | "rider" | "zone";
 type IconName = "map" | "check" | "users" | "zones" | "trips";
 type FleetTab = "riders" | "customers" | "pricing";
 type TripTab = "trips" | "payouts";
+type TripPeriod = "all" | "today" | "week" | "mtd" | "ytd" | "custom";
 type ActivityItem = {
   id: string;
   tone: string;
@@ -69,6 +70,31 @@ const fmtWhen = (value?: string | null) => {
   return d.toLocaleString("en-KE", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 };
 const shortId = (value: string) => value.length > 10 ? `${value.slice(0, 6)}…${value.slice(-4)}` : value;
+const localDateInput = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+
+function tripDateBounds(period: TripPeriod, from: string, to: string) {
+  if (period === "all") return { start: null, end: null };
+  const now = new Date();
+  let start: Date;
+  let end: Date;
+  if (period === "custom") {
+    start = new Date(`${from}T00:00:00`);
+    end = new Date(`${to}T00:00:00`);
+    end.setDate(end.getDate() + 1);
+  } else {
+    start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    if (period === "week") start.setDate(start.getDate() - ((start.getDay() + 6) % 7));
+    if (period === "mtd") start.setDate(1);
+    if (period === "ytd") start.setMonth(0, 1);
+    end = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+  }
+  return { start: start.getTime(), end: end.getTime() };
+}
+
+function rideTimestamp(value?: string) {
+  if (!value) return Number.NaN;
+  return Date.parse(value.includes("T") ? value : `${value.replace(" ", "T")}Z`);
+}
 
 const managerNav: Array<{ id: View; label: string; icon: IconName }> = [
   { id: "map", label: "Map", icon: "map" },
@@ -168,6 +194,19 @@ export default function App() {
   const [fleetTab, setFleetTab] = useState<FleetTab>("riders");
   const [mapLayers, setMapLayers] = useState<MapLayers>({ zones: true, rides: true, riders: true });
   const [tripTab, setTripTab] = useState<TripTab>("trips");
+  const [metricTickerPaused, setMetricTickerPaused] = useState(false);
+  const [tripRiderFilter, setTripRiderFilter] = useState("all");
+  const [tripPeriod, setTripPeriod] = useState<TripPeriod>("mtd");
+  const [tripCustomStart, setTripCustomStart] = useState(() => {
+    const now = new Date();
+    return localDateInput(new Date(now.getFullYear(), now.getMonth(), 1));
+  });
+  const [tripCustomEnd, setTripCustomEnd] = useState(() => localDateInput(new Date()));
+  const [selectedSettlementIds, setSelectedSettlementIds] = useState<string[]>([]);
+  const [riderFormOpen, setRiderFormOpen] = useState(false);
+  const [customerFormOpen, setCustomerFormOpen] = useState(false);
+  const [overallPricingOpen, setOverallPricingOpen] = useState(false);
+  const [planFormOpen, setPlanFormOpen] = useState(false);
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
 
   const notifRef = useRef<HTMLDivElement>(null);
@@ -277,16 +316,46 @@ export default function App() {
   const payoutApprovals = useMemo(() => approvals.filter((a) => a.flowName === "payout-authorization"), [approvals]);
   const unpaidRides = useMemo(() => rides.filter((r) => r.payout_status === "unpaid"), [rides]);
   const visibleRides = useMemo(() => (role === "rider" ? rides.filter((r) => r.rider_id === activeRiderId) : rides), [rides, role, activeRiderId]);
+  const tripBounds = useMemo(() => tripDateBounds(tripPeriod, tripCustomStart, tripCustomEnd), [tripPeriod, tripCustomStart, tripCustomEnd]);
+  const drilledRides = useMemo(() => visibleRides.filter((ride) => {
+    if (role !== "manager") return true;
+    if (tripRiderFilter !== "all" && ride.rider_id !== tripRiderFilter) return false;
+    const timestamp = rideTimestamp(ride.created_at);
+    return (tripBounds.start === null || timestamp >= tripBounds.start)
+      && (tripBounds.end === null || timestamp < tripBounds.end);
+  }), [visibleRides, role, tripRiderFilter, tripBounds]);
+  const drilledRideIds = useMemo(() => new Set(drilledRides.map((ride) => ride.id)), [drilledRides]);
+  const drilledPayments = useMemo(() => payments.filter((payment) => drilledRideIds.has(payment.ride_id)), [payments, drilledRideIds]);
+  const pendingApprovalByRide = useMemo(() => new Map(
+    payoutApprovals.map((approval) => [approval.runId.replace(/^payout:/, ""), approval]),
+  ), [payoutApprovals]);
+  const drilledPendingApprovals = useMemo(() => drilledRides
+    .map((ride) => pendingApprovalByRide.get(ride.id))
+    .filter((approval): approval is Approval => !!approval), [drilledRides, pendingApprovalByRide]);
+  const selectedPendingApprovals = drilledPendingApprovals.filter((approval) => selectedSettlementIds.includes(approval.runId.replace(/^payout:/, "")));
+  const periodRideTotal = drilledRides.reduce((total, ride) => total + ride.estimated_fare, 0);
+  const periodDistance = drilledRides.reduce((total, ride) => total + ride.distance_km, 0);
+  const periodAuthorizedTotal = drilledPayments.reduce((total, payment) => total + payment.amount, 0);
+  const periodPendingTotal = drilledRides.filter((ride) => ride.payout_status === "pending").reduce((total, ride) => total + ride.estimated_fare, 0);
   const selectedRide = useMemo(() => rides.find((r) => r.id === selectedRideId) ?? null, [rides, selectedRideId]);
   const detailRide = useMemo(() => rides.find((r) => r.id === detailRideId) ?? null, [rides, detailRideId]);
   const detailRider = useMemo(() => riders.find((r) => r.id === detailRide?.rider_id) ?? null, [riders, detailRide?.rider_id]);
   const detailPayment = useMemo(() => payments.find((p) => p.ride_id === detailRideId) ?? null, [payments, detailRideId]);
 
   useEffect(() => {
-    if (visibleRides.length && !visibleRides.some((r) => r.id === detailRideId)) {
-      setDetailRideId(visibleRides[0].id);
+    const candidates = role === "manager" && tripTab === "payouts"
+      ? drilledPayments.map((payment) => payment.ride_id)
+      : drilledRides.map((ride) => ride.id);
+    if (!candidates.length) {
+      if (detailRideId) setDetailRideId(null);
+    } else if (!candidates.includes(detailRideId ?? "")) {
+      setDetailRideId(candidates[0]);
     }
-  }, [visibleRides, detailRideId]);
+  }, [role, tripTab, drilledRides, drilledPayments, detailRideId]);
+
+  useEffect(() => {
+    setSelectedSettlementIds([]);
+  }, [tripPeriod, tripRiderFilter, tripCustomStart, tripCustomEnd]);
 
   const metrics = data?.metrics;
   const authorizedTotal = useMemo(() => payments.filter((p) => p.status === "authorized").reduce((s, p) => s + p.amount, 0), [payments]);
@@ -294,6 +363,15 @@ export default function App() {
   const verifiedCount = riders.filter((r) => r.kyc_status === "verified").length;
   const pendingKycCount = riders.filter((r) => r.kyc_status === "pending").length;
   const avgDuration = rides.length ? Math.round(rides.reduce((s, r) => s + r.duration_min, 0) / rides.length) : 0;
+  const tripKpis = [
+    { label: "Trips", value: drilledRides.length },
+    { label: "Gross", value: fmtMoney(periodRideTotal) },
+    { label: "Distance", value: fmtKm(periodDistance) },
+    { label: "Paid", value: fmtMoney(periodAuthorizedTotal) },
+    ...(role === "manager" ? [
+      { label: "Awaiting", value: fmtMoney(periodPendingTotal) },
+    ] : []),
+  ];
   const topZone = useMemo(() => {
     const entries = Object.entries(metrics?.byDestinationZone ?? {}).sort((a, b) => b[1] - a[1]);
     if (!entries.length) return "—";
@@ -379,10 +457,12 @@ export default function App() {
   function resetPlanForm() {
     setPlanEditId(null);
     setPlanForm(emptyPlanForm);
+    setPlanFormOpen(false);
   }
 
   function editPlan(plan: PricingPlan) {
     setPlanEditId(plan.id ?? null);
+    setPlanFormOpen(true);
     setPlanForm({
       name: plan.name ?? "",
       kind: plan.kind,
@@ -873,12 +953,49 @@ export default function App() {
     </section>
   );
   const requestPayout = (rideId: string) => void mutate(
-    () => api("/api/payouts/start", { method: "POST", body: JSON.stringify({ rideId }) }),
+    () => api("/api/payouts/start", { method: "POST", body: JSON.stringify({ rideId, requestedBy: activeRider?.name ?? "rider" }) }),
     "Payout sent for approval",
   );
 
+  const togglePendingSelection = (rideId: string) => setSelectedSettlementIds((current) =>
+    current.includes(rideId) ? current.filter((id) => id !== rideId) : [...current, rideId],
+  );
+  const toggleAllPendingSelection = () => {
+    const pendingIds = drilledPendingApprovals.map((approval) => approval.runId.replace(/^payout:/, ""));
+    const allSelected = pendingIds.length > 0 && pendingIds.every((id) => selectedSettlementIds.includes(id));
+    setSelectedSettlementIds((current) => allSelected
+      ? current.filter((id) => !pendingIds.includes(id))
+      : [...new Set([...current, ...pendingIds])]);
+  };
+  const settleSelectedPayouts = () => {
+    if (!selectedPendingApprovals.length) return;
+    const approvalsToSettle = selectedPendingApprovals;
+    void mutate(async () => {
+      const completedRideIds: string[] = [];
+      try {
+        for (const approval of approvalsToSettle) {
+          const rideId = approval.runId.replace(/^payout:/, "");
+          await api("/api/payouts/approve", {
+            method: "POST",
+            body: JSON.stringify({ runId: approval.runId, approvalId: approval.approvalId, rideId }),
+          });
+          completedRideIds.push(rideId);
+        }
+        return completedRideIds.length;
+      } catch (caught) {
+        if (completedRideIds.length) {
+          await refresh(true);
+          setSelectedSettlementIds((current) => current.filter((id) => !completedRideIds.includes(id)));
+        }
+        throw caught;
+      }
+    }, `Approved ${approvalsToSettle.length} payout${approvalsToSettle.length === 1 ? "" : "s"}`).then((completed) => {
+      if (completed !== undefined) setSelectedSettlementIds([]);
+    });
+  };
+
   const queueView = (
-    <section className="view view-page">
+    <section className="view view-page manager-page queue-page">
       <div className="queue-head">
         <span className={`queue-total ${notifCount + unpaidRides.length ? "" : "clear"}`}>
           {notifCount + unpaidRides.length
@@ -965,13 +1082,12 @@ export default function App() {
                 return (
                   <article className="action-card" key={ride.id}>
                     <div className="action-top">
-                      <span className="action-kind">Ready for payout</span>
+                      <span className="action-kind">Waiting for rider request</span>
                       <time>{fmtWhen(ride.created_at)}</time>
                     </div>
                     <h3>{rider?.name ?? "Rider"} · {fmtMoney(ride.estimated_fare)}</h3>
                     <p className="action-context">{ride.client} · {ride.origin_label ?? "Origin"} → {ride.destination_label ?? "Destination"} · {ride.distance_km} km</p>
                     <div className="action-buttons">
-                      <button className="primary compact-btn" disabled={busy} onClick={() => requestPayout(ride.id)}>Request payout</button>
                       <button className="ghost-btn compact-btn" onClick={() => { setDetailRideId(ride.id); setTripTab("trips"); setView("trips"); }}>View trip</button>
                     </div>
                   </article>
@@ -987,22 +1103,29 @@ export default function App() {
   const ridersPanel = (
     <>
       <Panel title="Add rider" subtitle="Creates the rider and starts KYC review">
-        <div className="form-grid compact">
-          <label>Name<input value={newRider.name} onChange={(e) => setNewRider({ ...newRider, name: e.target.value })} placeholder="Full name" /></label>
-          <label>Phone<input value={newRider.phone} onChange={(e) => setNewRider({ ...newRider, phone: e.target.value })} placeholder="+254..." /></label>
-          <label>ID number<input value={newRider.id_number} onChange={(e) => setNewRider({ ...newRider, id_number: e.target.value })} /></label>
-          <label>License<input value={newRider.license_number} onChange={(e) => setNewRider({ ...newRider, license_number: e.target.value })} /></label>
-        </div>
-        <div className="row">
-          <button className={pickTarget === "rider" ? "active" : ""} onClick={() => { setView("map"); setPickTarget("rider"); setZoneOpen(false); setTripOpen(false); }}>
-            {pickTarget === "rider" ? "Picking on map…" : (newRider.lat ? "Location pinned" : "Pin location on map")}
-          </button>
-          <button className="primary" disabled={busy || !newRider.name.trim() || !newRider.phone.trim()}
-            onClick={() => void mutate(() => api("/api/riders", { method: "POST", body: JSON.stringify({ ...newRider, lat: newRider.lat ? Number(newRider.lat) : null, lng: newRider.lng ? Number(newRider.lng) : null }) }).then(() => setNewRider({ name: "", phone: "", id_number: "", license_number: "", lat: "", lng: "" })), "Rider added")}>
-            Add rider
-          </button>
-        </div>
-        {newRider.lat && <p className="hint">Pinned: {Number(newRider.lat).toFixed(4)}, {Number(newRider.lng).toFixed(4)}</p>}
+        <button className="reveal-action" aria-expanded={riderFormOpen} onClick={() => setRiderFormOpen((open) => !open)}>
+          {riderFormOpen ? "Close form" : "Add rider"}
+        </button>
+        {riderFormOpen && (
+          <div className="reveal-form">
+            <div className="form-grid compact">
+              <label>Name<input value={newRider.name} onChange={(e) => setNewRider({ ...newRider, name: e.target.value })} placeholder="Full name" /></label>
+              <label>Phone<input value={newRider.phone} onChange={(e) => setNewRider({ ...newRider, phone: e.target.value })} placeholder="+254..." /></label>
+              <label>ID number<input value={newRider.id_number} onChange={(e) => setNewRider({ ...newRider, id_number: e.target.value })} /></label>
+              <label>License<input value={newRider.license_number} onChange={(e) => setNewRider({ ...newRider, license_number: e.target.value })} /></label>
+            </div>
+            <div className="row">
+              <button className={pickTarget === "rider" ? "active" : ""} onClick={() => { setView("map"); setPickTarget("rider"); setZoneOpen(false); setTripOpen(false); }}>
+                {pickTarget === "rider" ? "Picking on map…" : (newRider.lat ? "Location pinned" : "Pin location on map")}
+              </button>
+              <button className="primary" disabled={busy || !newRider.name.trim() || !newRider.phone.trim()}
+                onClick={() => void mutate(() => api("/api/riders", { method: "POST", body: JSON.stringify({ ...newRider, lat: newRider.lat ? Number(newRider.lat) : null, lng: newRider.lng ? Number(newRider.lng) : null }) }).then(() => { setNewRider({ name: "", phone: "", id_number: "", license_number: "", lat: "", lng: "" }); setRiderFormOpen(false); }), "Rider added")}>
+                Save rider
+              </button>
+            </div>
+            {newRider.lat && <p className="hint">Pinned: {Number(newRider.lat).toFixed(4)}, {Number(newRider.lng).toFixed(4)}</p>}
+          </div>
+        )}
       </Panel>
 
       <Panel title="Fleet" badge={riders.length} subtitle="Open a rider's trip form or remove them from the fleet">
@@ -1033,17 +1156,24 @@ export default function App() {
 
   const customersPanel = (
     <Panel title="Contracted customers" subtitle="Clients riders can select, with their own pricing plan" badge={customers.length}>
-      <div className="form-grid compact" style={{ marginBottom: 12 }}>
-        <label>Customer name<input value={newCustomer.name} onChange={(e) => setNewCustomer({ ...newCustomer, name: e.target.value })} placeholder="Business or person" /></label>
-        <label>Phone (optional)<input value={newCustomer.phone} onChange={(e) => setNewCustomer({ ...newCustomer, phone: e.target.value })} placeholder="+254..." /></label>
-        <label>Pricing plan
-          <select value={newCustomer.planId} onChange={(e) => setNewCustomer({ ...newCustomer, planId: e.target.value })}>
-            <option value="">Overall / zone pricing</option>
-            {plans.map((p) => <option key={p.id} value={p.id}>{p.name}{p.kind === "fixed" ? " (fixed)" : ""}</option>)}
-          </select>
-        </label>
-      </div>
-      <button className="primary compact-btn" disabled={busy || !newCustomer.name.trim()} onClick={() => void mutate(() => api("/api/customers", { method: "POST", body: JSON.stringify(newCustomer) }).then(() => setNewCustomer({ name: "", phone: "", planId: "" })), "Customer saved")}>Add customer</button>
+      <button className="reveal-action" aria-expanded={customerFormOpen} onClick={() => setCustomerFormOpen((open) => !open)}>
+        {customerFormOpen ? "Close form" : "Add customer"}
+      </button>
+      {customerFormOpen && (
+        <div className="reveal-form">
+          <div className="form-grid compact" style={{ marginBottom: 12 }}>
+            <label>Customer name<input value={newCustomer.name} onChange={(e) => setNewCustomer({ ...newCustomer, name: e.target.value })} placeholder="Business or person" /></label>
+            <label>Phone (optional)<input value={newCustomer.phone} onChange={(e) => setNewCustomer({ ...newCustomer, phone: e.target.value })} placeholder="+254..." /></label>
+            <label>Pricing plan
+              <select value={newCustomer.planId} onChange={(e) => setNewCustomer({ ...newCustomer, planId: e.target.value })}>
+                <option value="">Overall / zone pricing</option>
+                {plans.map((p) => <option key={p.id} value={p.id}>{p.name}{p.kind === "fixed" ? " (fixed)" : ""}</option>)}
+              </select>
+            </label>
+          </div>
+          <button className="primary compact-btn" disabled={busy || !newCustomer.name.trim()} onClick={() => void mutate(() => api("/api/customers", { method: "POST", body: JSON.stringify(newCustomer) }).then(() => { setNewCustomer({ name: "", phone: "", planId: "" }); setCustomerFormOpen(false); }), "Customer saved")}>Save customer</button>
+        </div>
+      )}
       <div className="list" style={{ marginTop: 14 }}>
         {customers.length === 0 ? <p className="hint">No saved customers yet.</p> : customers.map((c) => {
           const cPlan = plans.find((p) => p.id === c.plan_id);
@@ -1076,24 +1206,34 @@ export default function App() {
   const pricingPanel = (
     <>
       <Panel title="Overall pricing" subtitle="Default fares when a trip has no selected plan or zone">
-        <div className="form-grid compact">
-          <label>Base fare (KES)<input type="number" value={overallForm.baseFare} onChange={(e) => setOverallForm({ ...overallForm, baseFare: e.target.value })} /></label>
-          <label>Per km (KES)<input type="number" value={overallForm.perKm} onChange={(e) => setOverallForm({ ...overallForm, perKm: e.target.value })} /></label>
-          <label>Minimum fare (KES)<input type="number" value={overallForm.minFare} onChange={(e) => setOverallForm({ ...overallForm, minFare: e.target.value })} /></label>
-          <label>Multiplier<input type="number" step="0.05" value={overallForm.multiplier} onChange={(e) => setOverallForm({ ...overallForm, multiplier: e.target.value })} /></label>
-        </div>
-        <button className="primary compact-btn" style={{ marginTop: 12 }} disabled={busy}
-          onClick={() => void mutate(() => api("/api/pricing/overall", { method: "POST", body: JSON.stringify({
-            baseFare: Number(overallForm.baseFare), perKm: Number(overallForm.perKm),
-            minFare: Number(overallForm.minFare), multiplier: Number(overallForm.multiplier),
-          }) }), "Overall pricing saved")}>
-          Save overall plan
+        <button className="reveal-action" aria-expanded={overallPricingOpen} onClick={() => setOverallPricingOpen((open) => !open)}>
+          {overallPricingOpen ? "Close form" : "Edit overall pricing"}
         </button>
-        <p className="hint">Preview: {fmtMoney(Number(overallForm.baseFare) || 0)} + {fmtMoney(Number(overallForm.perKm) || 0)} per km, minimum {fmtMoney(Number(overallForm.minFare) || 0)}, ×{overallForm.multiplier || 1}.</p>
+        {overallPricingOpen && (
+          <div className="reveal-form">
+            <div className="form-grid compact">
+              <label>Base fare (KES)<input type="number" value={overallForm.baseFare} onChange={(e) => setOverallForm({ ...overallForm, baseFare: e.target.value })} /></label>
+              <label>Per km (KES)<input type="number" value={overallForm.perKm} onChange={(e) => setOverallForm({ ...overallForm, perKm: e.target.value })} /></label>
+              <label>Minimum fare (KES)<input type="number" value={overallForm.minFare} onChange={(e) => setOverallForm({ ...overallForm, minFare: e.target.value })} /></label>
+              <label>Multiplier<input type="number" step="0.05" value={overallForm.multiplier} onChange={(e) => setOverallForm({ ...overallForm, multiplier: e.target.value })} /></label>
+            </div>
+            <button className="primary compact-btn" style={{ marginTop: 12 }} disabled={busy}
+              onClick={() => void mutate(() => api("/api/pricing/overall", { method: "POST", body: JSON.stringify({
+                baseFare: Number(overallForm.baseFare), perKm: Number(overallForm.perKm),
+                minFare: Number(overallForm.minFare), multiplier: Number(overallForm.multiplier),
+              }) }).then(() => setOverallPricingOpen(false)), "Overall pricing saved")}>
+              Save overall plan
+            </button>
+            <p className="hint">Preview: {fmtMoney(Number(overallForm.baseFare) || 0)} + {fmtMoney(Number(overallForm.perKm) || 0)} per km, minimum {fmtMoney(Number(overallForm.minFare) || 0)}, ×{overallForm.multiplier || 1}.</p>
+          </div>
+        )}
       </Panel>
 
       <Panel title="General pricing plans" subtitle="Selectable when logging a trip or assigned to a contracted customer" badge={plans.length}>
-        <div className="form-grid compact">
+        <button className="reveal-action" aria-expanded={planFormOpen} onClick={() => setPlanFormOpen((open) => !open)}>
+          {planFormOpen ? "Close form" : planEditId ? "Edit pricing plan" : "Add pricing plan"}
+        </button>
+        {planFormOpen && <div className="reveal-form"><div className="form-grid compact">
           <label>Plan name<input value={planForm.name} onChange={(e) => setPlanForm({ ...planForm, name: e.target.value })} placeholder="e.g. Airport express" /></label>
           <label>Plan type
             <select value={planForm.kind} onChange={(e) => setPlanForm({ ...planForm, kind: e.target.value as "full" | "fixed" })}>
@@ -1119,6 +1259,7 @@ export default function App() {
           </button>
           {planEditId && <button className="ghost-btn compact-btn" onClick={resetPlanForm}>Cancel edit</button>}
         </div>
+        </div>}
 
         <div className="list" style={{ marginTop: 14 }}>
           {plans.length === 0 ? <p className="hint">No general plans yet.</p> : plans.map((plan) => (
@@ -1146,7 +1287,7 @@ export default function App() {
   );
 
   const ridersView = (
-    <section className="view view-page">
+    <section className="view view-page manager-page fleet-page">
       <div className="sub-tabs" role="tablist" aria-label="Manage section">
         {([["riders", "Riders"], ["customers", "Customers"], ["pricing", "Pricing"]] as [FleetTab, string][]).map(([id, label]) => (
           <button key={id} role="tab" aria-selected={fleetTab === id} className={fleetTab === id ? "active" : ""} onClick={() => setFleetTab(id)}>{label}</button>
@@ -1162,7 +1303,7 @@ export default function App() {
   );
 
   const zonesView = (
-    <section className="view view-page">
+    <section className="view view-page manager-page zones-page">
       <div className="zones-actions">
         <button className="primary compact-btn" onClick={openZoneDrawer}>Draw zone</button>
       </div>
@@ -1192,17 +1333,17 @@ export default function App() {
   );
 
   const tripsView = (
-    <section className="view view-page">
+    <section className="view view-page manager-page trips-page">
       {role === "manager" ? (
         <div className="sub-tabs trips-tabs" role="tablist" aria-label="Trip records">
-          {([["trips", "Trips", visibleRides.length], ["payouts", "Payouts", payments.length]] as [TripTab, string, number][]).map(([id, label, count]) => (
+          {([ ["trips", "Trips", drilledRides.length], ["payouts", "Payouts", drilledPayments.length] ] as [TripTab, string, number][]).map(([id, label, count]) => (
             <button key={id} role="tab" aria-selected={tripTab === id} className={tripTab === id ? "active" : ""} onClick={() => setTripTab(id)}>
               {label} <b>{count}</b>
             </button>
           ))}
         </div>
       ) : (
-        <div className="page-head compact">
+        <div className="page-head compact trip-rider-head">
           <div>
             <h1>My trips</h1>
           </div>
@@ -1210,7 +1351,34 @@ export default function App() {
         </div>
       )}
 
-      <div className="page-scroll trip-scroll">
+      {role === "manager" && (
+        <div className="trip-drill-controls">
+          <label>Rider
+            <select value={tripRiderFilter} onChange={(event) => setTripRiderFilter(event.target.value)}>
+              <option value="all">All riders</option>
+              {riders.map((rider) => <option key={rider.id} value={rider.id}>{rider.name}</option>)}
+            </select>
+          </label>
+          <label>Period
+            <select value={tripPeriod} onChange={(event) => setTripPeriod(event.target.value as TripPeriod)}>
+              <option value="today">Today</option>
+              <option value="week">This week</option>
+              <option value="mtd">Month to date</option>
+              <option value="ytd">Year to date</option>
+              <option value="custom">Custom range</option>
+              <option value="all">All time</option>
+            </select>
+          </label>
+          {tripPeriod === "custom" && (
+            <div className="trip-custom-range">
+              <label>From<input type="date" value={tripCustomStart} max={tripCustomEnd} onChange={(event) => setTripCustomStart(event.target.value)} /></label>
+              <label>To<input type="date" value={tripCustomEnd} min={tripCustomStart} onChange={(event) => setTripCustomEnd(event.target.value)} /></label>
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="trip-dashboard">
         <section className={`latest-trip ${detailRide ? "" : "empty"}`}>
           {!detailRide ? (
             <div className="latest-empty">
@@ -1228,7 +1396,7 @@ export default function App() {
                     {(detailRider?.name ?? "?").slice(0, 1)}
                   </span>
                   <div>
-                    <small>{detailRide.id === visibleRides[0]?.id ? "Latest trip" : "Selected trip"}</small>
+                    <small>{detailRide.id === drilledRides[0]?.id ? "Latest trip" : "Selected trip"}</small>
                     <strong>{detailRider?.name ?? "Rider"}</strong>
                   </div>
                 </div>
@@ -1236,6 +1404,9 @@ export default function App() {
                   <strong>{fmtMoney(detailRide.estimated_fare)}</strong>
                   <span className={`status-pill ${detailRide.payout_status}`}>{detailRide.payout_status}</span>
                 </div>
+                <button className="icon-btn latest-map-btn" title="Show on map" aria-label="Show selected trip on map" onClick={() => { setSelectedRideId(detailRide.id); setView("map"); }}>
+                  <Icon name="map" />
+                </button>
               </div>
 
               <div className="latest-route">
@@ -1267,12 +1438,20 @@ export default function App() {
                   <>
                     <span className="payout-mark">!</span>
                     <div>
-                      <strong>{detailRide.payout_status === "pending" ? "Payout awaiting approval" : "Payout not authorized yet"}</strong>
-                      <small>{role === "manager" ? "Send it for approval from here." : "It will show here once the manager authorizes it."}</small>
+                      <strong>{detailRide.payout_status === "pending"
+                        ? "Awaiting manager approval"
+                        : detailRide.payout_status === "rejected"
+                          ? "Payout request rejected"
+                          : role === "manager" ? "Waiting for rider request" : "Ready to request payout"}</strong>
+                      <small>{detailRide.payout_status === "pending"
+                        ? role === "manager" ? "Review this request in the payout queue." : "Your request is waiting for manager approval."
+                        : detailRide.payout_status === "rejected"
+                          ? "This payout request was rejected."
+                          : role === "manager" ? "The rider must request payout before you can approve it." : "Submit this trip for payout approval."}</small>
                     </div>
-                    {role === "manager" && detailRide.payout_status === "unpaid" && (
+                    {role === "rider" && detailRide.payout_status === "unpaid" && (
                       <button className="primary compact-btn" disabled={busy}
-                        onClick={() => void mutate(() => api("/api/payouts/start", { method: "POST", body: JSON.stringify({ rideId: detailRide.id }) }), "Payout sent for approval")}>
+                        onClick={() => requestPayout(detailRide.id)}>
                         Request payout
                       </button>
                     )}
@@ -1280,80 +1459,99 @@ export default function App() {
                 )}
               </div>
 
-              <div className="latest-actions">
-                <button className="ghost-btn compact-btn" onClick={() => { setSelectedRideId(detailRide.id); setView("map"); }}>Show on map</button>
-              </div>
             </>
           )}
         </section>
 
-        <div className="metric-strip">
-          <span><small>Trips</small><strong>{metrics?.rideCount ?? 0}</strong></span>
-          <span><small>Distance</small><strong>{fmtKm(metrics?.totalDistanceKm ?? 0)}</strong></span>
-          <span><small>Avg fare</small><strong>{fmtMoney(metrics?.avgFare ?? 0)}</strong></span>
-          <span><small>Avg time</small><strong>{avgDuration} min</strong></span>
-          {role === "manager" && (
-            <>
-              <span><small>Authorized</small><strong>{fmtMoney(authorizedTotal)}</strong></span>
-              <span><small>Pending</small><strong>{fmtMoney(pendingPayoutAmount)}</strong></span>
-            </>
-          )}
+        <div className={`metric-marquee ${metricTickerPaused ? "paused" : ""}`} role="group" aria-label="Trip performance metrics">
+          <div className="metric-marquee-window">
+            <div className="metric-marquee-track">
+              {[0, 1, 2].map((copy) => (
+                <div className={`metric-strip ${copy ? "metric-strip-copy" : ""}`} key={copy} aria-hidden={copy > 0}>
+                  {tripKpis.map(({ label, value }) => (
+                    <span key={label}><small>{label}</small><strong>{value}</strong></span>
+                  ))}
+                </div>
+              ))}
+            </div>
+          </div>
+          <button className="metric-toggle" aria-label={metricTickerPaused ? "Resume metrics ticker" : "Pause metrics ticker"} aria-pressed={metricTickerPaused} onClick={() => setMetricTickerPaused((paused) => !paused)}>
+            {metricTickerPaused ? (
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z" /></svg>
+            ) : (
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M7 5h4v14H7zM15 5h4v14h-4z" /></svg>
+            )}
+          </button>
         </div>
 
-        {role === "manager" && tripTab === "payouts" ? (
-          <Panel title="Authorized payouts" badge={payments.length} subtitle="Who got paid and for which trip">
-            <div className="record-table">
-              {payments.length === 0 ? <p className="hint">No payouts authorized yet.</p> : payments.map((p) => {
-                const ride = rides.find((r) => r.id === p.ride_id);
-                const rider = riders.find((r) => r.id === ride?.rider_id);
-                return (
-                  <button className={`trip-row ${detailRideId === p.ride_id ? "selected" : ""}`} key={p.ride_id} onClick={() => setDetailRideId(p.ride_id)}>
-                    <div className="trip-row-head">
-                      <span className="avatar-sm" style={{ background: rider?.color ?? "#888" }}>{(rider?.name ?? "?").slice(0, 1)}</span>
-                      <div className="trip-row-name">
-                        <strong>{rider?.name ?? "Rider"}</strong>
-                        <small>{ride?.client ?? `Ride ${shortId(p.ride_id)}`}</small>
+        <div className="trip-list-stage">
+          {role === "manager" && tripTab === "payouts" ? (
+            <Panel title="Payouts" badge={drilledPayments.length} subtitle="Select a payout for details">
+              <div className="record-table trip-records">
+                {drilledPayments.length === 0 ? <p className="hint">No authorized payouts in this period.</p> : drilledPayments.map((p) => {
+                  const ride = rides.find((r) => r.id === p.ride_id);
+                  const rider = riders.find((r) => r.id === ride?.rider_id);
+                  const primary = rider?.name ?? `Ride ${shortId(p.ride_id)}`;
+                  const route = ride ? `${ride.origin_label ?? "Origin"} → ${ride.destination_label ?? "Destination"}` : "Trip details unavailable";
+                  return (
+                    <button className={`trip-row ${detailRideId === p.ride_id ? "selected" : ""}`} key={p.ride_id} title={`${primary} · ${route}`} aria-label={`${primary}, ${route}, ${fmtMoney(p.amount)}, authorized`} aria-pressed={detailRideId === p.ride_id} onClick={() => setDetailRideId(p.ride_id)}>
+                      <div className="trip-row-head">
+                        <span className="avatar-sm" style={{ background: rider?.color ?? "#888" }}>{(rider?.name ?? "?").slice(0, 1)}</span>
+                        <div className="trip-row-name"><strong>{primary} · {route}</strong></div>
+                        <div className="trip-row-side">
+                          <span className="trip-fare">{fmtMoney(p.amount)}</span>
+                          <span className="status-pill authorized">authorized</span>
+                        </div>
                       </div>
-                      <div className="trip-row-side">
-                        <span className="trip-fare">{fmtMoney(p.amount)}</span>
-                        <span className="status-pill authorized">authorized</span>
-                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </Panel>
+          ) : (
+            <Panel title={role === "manager" ? "Trips" : "Trip history"} badge={drilledRides.length} subtitle="Select a trip for details">
+              {role === "manager" && (
+                <div className="trip-settlement-bar">
+                  <span>{selectedPendingApprovals.length} selected · {fmtMoney(selectedPendingApprovals.reduce((total, approval) => total + (rides.find((ride) => ride.id === approval.runId.replace(/^payout:/, ""))?.estimated_fare ?? 0), 0))}</span>
+                  <div>
+                    <button className="ghost-btn compact-btn" disabled={!drilledPendingApprovals.length} onClick={toggleAllPendingSelection}>
+                      {drilledPendingApprovals.length > 0 && drilledPendingApprovals.every((approval) => selectedSettlementIds.includes(approval.runId.replace(/^payout:/, ""))) ? "Clear selection" : "Select pending"}
+                    </button>
+                    <button className="primary compact-btn" disabled={!selectedPendingApprovals.length || busy} onClick={settleSelectedPayouts}>
+                      Settle selected
+                    </button>
+                  </div>
+                </div>
+              )}
+              <div className="record-table trip-records">
+                {drilledRides.length === 0 ? <p className="hint">No trips in this period.</p> : drilledRides.map((ride) => {
+                  const rider = riders.find((r) => r.id === ride.rider_id);
+                  const primary = role === "manager" ? (rider?.name ?? "Rider") : ride.client;
+                  const pendingApproval = pendingApprovalByRide.get(ride.id);
+                  return (
+                    <div className="trip-list-entry" key={ride.id}>
+                      {role === "manager" && pendingApproval && (
+                        <input type="checkbox" checked={selectedSettlementIds.includes(ride.id)} aria-label={`Select payout for ${primary}`} onChange={() => togglePendingSelection(ride.id)} />
+                      )}
+                      <button className={`trip-row ${detailRideId === ride.id ? "selected" : ""}`} title={`${primary} · ${ride.origin_label ?? "Origin"} → ${ride.destination_label ?? "Destination"}`} aria-label={`${primary}, ${ride.origin_label ?? "Origin"} to ${ride.destination_label ?? "Destination"}, ${fmtMoney(ride.estimated_fare)}, ${ride.payout_status}`} aria-pressed={detailRideId === ride.id} onClick={() => setDetailRideId(ride.id)}>
+                        <div className="trip-row-head">
+                          <span className="avatar-sm" style={{ background: rider?.color ?? "#888" }}>{(rider?.name ?? "?").slice(0, 1)}</span>
+                          <div className="trip-row-name">
+                            <strong>{primary} · {ride.origin_label ?? "Origin"} → {ride.destination_label ?? "Destination"}</strong>
+                          </div>
+                          <div className="trip-row-side">
+                            <span className="trip-fare">{fmtMoney(ride.estimated_fare)}</span>
+                            <span className={`status-pill ${ride.payout_status}`}>{ride.payout_status}</span>
+                          </div>
+                        </div>
+                      </button>
                     </div>
-                    <div className="trip-route">{ride ? `${ride.origin_label ?? "Origin"} → ${ride.destination_label ?? "Destination"}` : shortId(p.ride_id)}</div>
-                    <div className="trip-meta">
-                      <span>By {p.authorized_by ?? "manager"}</span>
-                      <span>{fmtWhen(p.created_at)}</span>
-                      <span>Ref {shortId(p.run_id)}</span>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </Panel>
-        ) : (
-          <Panel title={role === "manager" ? "All trips" : "Trip history"} badge={visibleRides.length} subtitle="Select a trip to view its route and payout">
-            <div className="record-table trip-records">
-              {visibleRides.length === 0 ? <p className="hint">No trips yet.</p> : visibleRides.map((ride) => {
-                const rider = riders.find((r) => r.id === ride.rider_id);
-                const primary = role === "manager" ? (rider?.name ?? "Rider") : ride.client;
-                return (
-                  <button className={`trip-row ${detailRideId === ride.id ? "selected" : ""}`} key={ride.id} title={`${primary} · ${ride.origin_label ?? "Origin"} → ${ride.destination_label ?? "Destination"}`} aria-label={`${primary}, ${ride.origin_label ?? "Origin"} to ${ride.destination_label ?? "Destination"}, ${fmtMoney(ride.estimated_fare)}, ${ride.payout_status}`} aria-pressed={detailRideId === ride.id} onClick={() => setDetailRideId(ride.id)}>
-                    <div className="trip-row-head">
-                      <span className="avatar-sm" style={{ background: rider?.color ?? "#888" }}>{(rider?.name ?? "?").slice(0, 1)}</span>
-                      <div className="trip-row-name">
-                        <strong>{primary} · {ride.origin_label ?? "Origin"} → {ride.destination_label ?? "Destination"}</strong>
-                      </div>
-                      <div className="trip-row-side">
-                        <span className="trip-fare">{fmtMoney(ride.estimated_fare)}</span>
-                        <span className={`status-pill ${ride.payout_status}`}>{ride.payout_status}</span>
-                      </div>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </Panel>
-        )}
+                  );
+                })}
+              </div>
+            </Panel>
+          )}
+        </div>
       </div>
     </section>
   );

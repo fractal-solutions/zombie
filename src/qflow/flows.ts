@@ -275,8 +275,19 @@ class LoadPayoutRideNode extends AsyncNodeAny {
       amount: result.ride.estimated_fare,
       runId: `payout:${result.ride.id}`,
       operationId: `payout:${result.ride.id}`,
-      authorizedBy: shared.authorizedBy ?? "manager",
+      requestedBy: shared.requestedBy ?? result.rider.name,
     };
+    return "default";
+  }
+}
+
+class StampPayoutApprovalNode extends AsyncNodeAny {
+  async execAsync(_prep: unknown, shared: Record<string, any>) {
+    return { ...shared.payout, authorizedBy: shared.approval?.by ?? "manager" };
+  }
+
+  async postAsync(shared: Record<string, any>, _prep: unknown, payout: unknown) {
+    shared.payout = payout;
     return "default";
   }
 }
@@ -317,6 +328,7 @@ export function buildPayoutFlow() {
     promptKey: "approvalPrompt",
     resultKey: "approval",
   });
+  const stampApproval = new StampPayoutApprovalNode();
   const authorize = new ReplaySafeNodeAny({
     kind: "payout",
     operationId: "{{rideId}}",
@@ -335,31 +347,41 @@ export function buildPayoutFlow() {
   const reject = new RejectPayoutNode();
 
   load.next(gate);
-  gate.next(authorize, "approve");
+  gate.next(stampApproval, "approve");
   gate.next(reject, "reject");
+  stampApproval.next(authorize);
   authorize.next(finalize);
 
   return new DurableFlowAny(load, {
     checkpointer,
     name: "payout-authorization",
-    version: "1.0.0",
+    version: "1.1.0",
+    onVersionMismatch: "migrate",
+    migrate: ({ shared }: any) => shared,
   });
 }
 
-export async function startPayout(rideId: string, authorizedBy = "manager") {
+export async function startPayout(rideId: string, requestedBy = "rider") {
   const existing = getPayment(rideId);
   if (existing) return { alreadyAuthorized: true, payment: existing };
   const ride = getRide(rideId);
   if (!ride) throw new Error(`Ride '${rideId}' not found`);
+  if (ride.payout_status === "authorized") throw new Error("This trip has already been paid");
 
-  return buildPayoutFlow().runDurable({
-    runId: `payout:${rideId}`,
-    shared: {
-      rideId,
-      authorizedBy,
-      approvalPrompt: `Authorize payout of KES ${ride.estimated_fare} to ${ride.rider_id} for ${rideId}?`,
-    },
-  });
+  setRidePayoutStatus(rideId, "pending");
+  try {
+    return await buildPayoutFlow().runDurable({
+      runId: `payout:${rideId}`,
+      shared: {
+        rideId,
+        requestedBy,
+        approvalPrompt: `${requestedBy} requested KES ${ride.estimated_fare} for trip ${rideId}. Approve payout?`,
+      },
+    });
+  } catch (error) {
+    if (!getPayment(rideId)) setRidePayoutStatus(rideId, ride.payout_status);
+    throw error;
+  }
 }
 
 export function listPendingApprovals() {
