@@ -47,6 +47,7 @@ type View = "map" | "queue" | "riders" | "zones" | "trips";
 type PickTarget = "none" | "origin" | "destination" | "rider" | "zone";
 type IconName = "map" | "check" | "users" | "zones" | "trips";
 type FleetTab = "riders" | "customers" | "pricing";
+type TripTab = "trips" | "payouts";
 type ConfirmState = { title: string; message: string; confirmLabel?: string; onConfirm: () => void };
 
 const fmtMoney = (value: number) => `KES ${Number(value ?? 0).toLocaleString("en-KE")}`;
@@ -156,6 +157,7 @@ export default function App() {
   const [overallForm, setOverallForm] = useState({ baseFare: "80", perKm: "35", minFare: "120", multiplier: "1" });
   const [fleetTab, setFleetTab] = useState<FleetTab>("riders");
   const [mapLayers, setMapLayers] = useState<MapLayers>({ zones: true, rides: true, riders: true });
+  const [tripTab, setTripTab] = useState<TripTab>("trips");
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
 
   const notifRef = useRef<HTMLDivElement>(null);
@@ -267,6 +269,7 @@ export default function App() {
   const visibleRides = useMemo(() => (role === "rider" ? rides.filter((r) => r.rider_id === activeRiderId) : rides), [rides, role, activeRiderId]);
   const selectedRide = useMemo(() => rides.find((r) => r.id === selectedRideId) ?? null, [rides, selectedRideId]);
   const detailRide = useMemo(() => rides.find((r) => r.id === detailRideId) ?? null, [rides, detailRideId]);
+  const detailRider = useMemo(() => riders.find((r) => r.id === detailRide?.rider_id) ?? null, [riders, detailRide?.rider_id]);
   const detailPayment = useMemo(() => payments.find((p) => p.ride_id === detailRideId) ?? null, [payments, detailRideId]);
 
   useEffect(() => {
@@ -1149,100 +1152,126 @@ export default function App() {
 
   const tripsView = (
     <section className="view view-page">
-      <div className="page-head compact">
-        <div>
-          <p className="eyebrow">{role === "manager" ? "Manager" : "Rider"}</p>
-          <h1>{role === "manager" ? "Trips & payouts" : "My trips"}</h1>
+      {role === "manager" ? (
+        <div className="sub-tabs trips-tabs" role="tablist" aria-label="Trip records">
+          {([["trips", "Trips", visibleRides.length], ["payouts", "Payouts", payments.length]] as [TripTab, string, number][]).map(([id, label, count]) => (
+            <button key={id} role="tab" aria-selected={tripTab === id} className={tripTab === id ? "active" : ""} onClick={() => setTripTab(id)}>
+              {label} <b>{count}</b>
+            </button>
+          ))}
         </div>
-        {role === "rider" && <button className="primary compact-btn" onClick={openTripDrawer}>New trip</button>}
-      </div>
+      ) : (
+        <div className="page-head compact">
+          <div>
+            <h1>My trips</h1>
+          </div>
+          <button className="primary compact-btn" onClick={openTripDrawer}>New trip</button>
+        </div>
+      )}
 
       <div className="page-scroll trip-scroll">
-        <Panel title={detailRide ? "Latest trip" : "Trip details"} subtitle={detailRide ? `${detailRide.client} · ${shortId(detailRide.id)}` : "Your most recent trip shows here"}>
+        <section className={`latest-trip ${detailRide ? "" : "empty"}`}>
           {!detailRide ? (
-            <p className="hint">Log a trip to see its fare and payout details here.</p>
-          ) : (
-            <div className="detail-card">
-              <div className="detail-grid">
-                <div><small>Client</small><strong>{detailRide.client}</strong></div>
-                <div><small>Fare</small><strong>{fmtMoney(detailRide.estimated_fare)}</strong></div>
-                <div><small>Route</small><strong>{detailRide.origin_label ?? "Origin"} → {detailRide.destination_label ?? "Destination"}</strong></div>
-                <div><small>Payout</small><strong><span className={`status-pill ${detailRide.payout_status}`}>{detailRide.payout_status}</span></strong></div>
-              </div>
-              <div className="detail-divider" />
-              {detailPayment ? (
-                <div className="detail-grid">
-                  <div><small>Authorized amount</small><strong>{fmtMoney(detailPayment.amount)}</strong></div>
-                  <div><small>Authorized by</small><strong>{detailPayment.authorized_by ?? "manager"}</strong></div>
-                  <div><small>Authorized at</small><strong>{fmtWhen(detailPayment.created_at)}</strong></div>
-                  <div><small>Reference</small><strong className="mono">{shortId(detailPayment.run_id)}</strong></div>
-                </div>
-              ) : (
-                <div className="detail-empty">
-                  <p className="hint">{role === "manager" ? "No payout authorized for this trip yet." : "Payout not authorized yet. You'll see the details here as soon as the manager approves it."}</p>
-                  {role === "manager" && detailRide.payout_status === "unpaid" && (
-                    <button className="primary compact-btn" disabled={busy} onClick={() => void mutate(() => api("/api/payouts/start", { method: "POST", body: JSON.stringify({ rideId: detailRide.id }) }), "Payout sent for approval")}>Request payout</button>
-                  )}
-                  {role === "manager" && detailRide.payout_status === "pending" && (
-                    <p className="hint">This payout is waiting for manager approval in the Queue.</p>
-                  )}
-                </div>
-              )}
-              <div className="detail-actions">
-                <button className="ghost-btn compact-btn" onClick={() => { setSelectedRideId(detailRide.id); setView("map"); }}>Show on map</button>
+            <div className="latest-empty">
+              <span className="latest-icon">↗</span>
+              <div>
+                <strong>No trip selected</strong>
+                <p>Log a trip or pick one from the list to see its fare and payout here.</p>
               </div>
             </div>
-          )}
-        </Panel>
+          ) : (
+            <>
+              <div className="latest-head">
+                <div className="latest-rider">
+                  <span className="avatar-sm" style={{ background: detailRider?.color ?? "#888" }}>
+                    {(detailRider?.name ?? "?").slice(0, 1)}
+                  </span>
+                  <div>
+                    <small>Latest trip</small>
+                    <strong>{detailRider?.name ?? "Rider"}</strong>
+                  </div>
+                </div>
+                <div className="latest-fare">
+                  <strong>{fmtMoney(detailRide.estimated_fare)}</strong>
+                  <span className={`status-pill ${detailRide.payout_status}`}>{detailRide.payout_status}</span>
+                </div>
+              </div>
 
-        <div className="metrics-grid compact-metrics">
-          <MetricCard label="Trips" value={String(metrics?.rideCount ?? 0)} tone="ink" small />
-          <MetricCard label="Distance" value={fmtKm(metrics?.totalDistanceKm ?? 0)} tone="green" small />
-          <MetricCard label="Avg fare" value={fmtMoney(metrics?.avgFare ?? 0)} tone="ink" small />
-          <MetricCard label="Avg duration" value={`${avgDuration} min`} tone="ink" small />
-          {role === "manager" && <MetricCard label="Authorized payouts" value={fmtMoney(authorizedTotal)} tone="green" small />}
-          {role === "manager" && <MetricCard label="Pending payouts" value={fmtMoney(pendingPayoutAmount)} tone="warn" small />}
+              <div className="latest-route">
+                <span className="route-dot origin" />
+                <span>{detailRide.origin_label ?? "Origin"}</span>
+                <span className="route-arrow">→</span>
+                <span className="route-dot dest" />
+                <span>{detailRide.destination_label ?? "Destination"}</span>
+              </div>
+
+              <div className="latest-meta">
+                <span>{detailRide.client}</span>
+                <span>{detailRide.distance_km} km</span>
+                <span>{detailRide.duration_min} min</span>
+                {detailRide.pricing_plan_name && <span>{detailRide.pricing_plan_name}</span>}
+                <span>{fmtWhen(detailRide.created_at)}</span>
+              </div>
+
+              <div className={`latest-payout ${detailPayment ? "done" : ""}`}>
+                {detailPayment ? (
+                  <>
+                    <span className="payout-mark">✓</span>
+                    <div>
+                      <strong>Authorized · {fmtMoney(detailPayment.amount)}</strong>
+                      <small>by {detailPayment.authorized_by ?? "manager"} · {fmtWhen(detailPayment.created_at)} · Ref {shortId(detailPayment.run_id)}</small>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <span className="payout-mark">!</span>
+                    <div>
+                      <strong>{detailRide.payout_status === "pending" ? "Payout awaiting approval" : "Payout not authorized yet"}</strong>
+                      <small>{role === "manager" ? "Send it for approval from here." : "It will show here once the manager authorizes it."}</small>
+                    </div>
+                    {role === "manager" && detailRide.payout_status === "unpaid" && (
+                      <button className="primary compact-btn" disabled={busy}
+                        onClick={() => void mutate(() => api("/api/payouts/start", { method: "POST", body: JSON.stringify({ rideId: detailRide.id }) }), "Payout sent for approval")}>
+                        Request payout
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+
+              <div className="latest-actions">
+                <button className="ghost-btn compact-btn" onClick={() => { setSelectedRideId(detailRide.id); setView("map"); }}>Show on map</button>
+              </div>
+            </>
+          )}
+        </section>
+
+        <div className="metric-strip">
+          <span><small>Trips</small><strong>{metrics?.rideCount ?? 0}</strong></span>
+          <span><small>Distance</small><strong>{fmtKm(metrics?.totalDistanceKm ?? 0)}</strong></span>
+          <span><small>Avg fare</small><strong>{fmtMoney(metrics?.avgFare ?? 0)}</strong></span>
+          <span><small>Avg time</small><strong>{avgDuration} min</strong></span>
+          {role === "manager" && (
+            <>
+              <span><small>Authorized</small><strong>{fmtMoney(authorizedTotal)}</strong></span>
+              <span><small>Pending</small><strong>{fmtMoney(pendingPayoutAmount)}</strong></span>
+            </>
+          )}
         </div>
 
-        <Panel title={role === "manager" ? "All trips" : "Trip history"} badge={visibleRides.length} subtitle="Select a trip to inspect payout details">
-          <div className="trip-table compact-trips">
-            {visibleRides.length === 0 ? <p className="hint">No trips yet.</p> : visibleRides.map((ride) => {
-              const rider = riders.find((r) => r.id === ride.rider_id);
-              return (
-                <button className={`trip-row ${detailRideId === ride.id ? "selected" : ""}`} key={ride.id} onClick={() => setDetailRideId(detailRideId === ride.id ? null : ride.id)}>
-                  <div className="trip-row-main">
-                    <div className="trip-row-top">
-                      <strong>{ride.client}</strong>
-                      <span className="trip-fare">{fmtMoney(ride.estimated_fare)}</span>
-                    </div>
-                    <div className="trip-route">{ride.origin_label ?? "Origin"} → {ride.destination_label ?? "Destination"}</div>
-                    <div className="trip-meta">
-                      <span>{rider?.name ?? "Rider"}</span>
-                      <span>{ride.distance_km} km</span>
-                      <span>{ride.duration_min} min</span>
-                      {ride.pricing_plan_name && <span>{ride.pricing_plan_name}</span>}
-                      <span>{fmtWhen(ride.created_at)}</span>
-                    </div>
-                  </div>
-                  <span className={`status-pill ${ride.payout_status}`}>{ride.payout_status}</span>
-                </button>
-              );
-            })}
-          </div>
-        </Panel>
-
-        {role === "manager" && (
-          <Panel title="Authorized payouts" badge={payments.length} subtitle="Complete payout history">
-            <div className="trip-table">
+        {role === "manager" && tripTab === "payouts" ? (
+          <Panel title="Authorized payouts" badge={payments.length} subtitle="Who got paid and for which trip">
+            <div className="record-table">
               {payments.length === 0 ? <p className="hint">No payouts authorized yet.</p> : payments.map((p) => {
                 const ride = rides.find((r) => r.id === p.ride_id);
                 const rider = riders.find((r) => r.id === ride?.rider_id);
                 return (
                   <button className={`trip-row ${detailRideId === p.ride_id ? "selected" : ""}`} key={p.ride_id} onClick={() => setDetailRideId(p.ride_id)}>
+                    <span className="avatar-sm" style={{ background: rider?.color ?? "#888" }}>{(rider?.name ?? "?").slice(0, 1)}</span>
                     <div className="trip-row-main">
                       <div className="trip-row-top">
-                        <strong>{fmtMoney(p.amount)}</strong>
-                        <span className="trip-fare">{rider?.name ?? "Rider"}</span>
+                        <strong>{rider?.name ?? "Rider"}</strong>
+                        <span className="trip-fare">{fmtMoney(p.amount)}</span>
                       </div>
                       <div className="trip-route">{ride ? `${ride.client} · ${ride.origin_label ?? "Origin"} → ${ride.destination_label ?? "Destination"}` : `Ride ${shortId(p.ride_id)}`}</div>
                       <div className="trip-meta">
@@ -1252,6 +1281,35 @@ export default function App() {
                       </div>
                     </div>
                     <span className="status-pill authorized">authorized</span>
+                  </button>
+                );
+              })}
+            </div>
+          </Panel>
+        ) : (
+          <Panel title={role === "manager" ? "All trips" : "Trip history"} badge={visibleRides.length} subtitle="Select a trip to inspect its payout">
+            <div className="record-table">
+              {visibleRides.length === 0 ? <p className="hint">No trips yet.</p> : visibleRides.map((ride) => {
+                const rider = riders.find((r) => r.id === ride.rider_id);
+                const primary = role === "manager" ? (rider?.name ?? "Rider") : ride.client;
+                const secondary = role === "manager" ? ride.client : (rider?.name ?? "Rider");
+                return (
+                  <button className={`trip-row ${detailRideId === ride.id ? "selected" : ""}`} key={ride.id} onClick={() => setDetailRideId(detailRideId === ride.id ? null : ride.id)}>
+                    <span className="avatar-sm" style={{ background: rider?.color ?? "#888" }}>{(rider?.name ?? "?").slice(0, 1)}</span>
+                    <div className="trip-row-main">
+                      <div className="trip-row-top">
+                        <strong>{primary}</strong>
+                        <span className="trip-fare">{fmtMoney(ride.estimated_fare)}</span>
+                      </div>
+                      <div className="trip-route">{secondary} · {ride.origin_label ?? "Origin"} → {ride.destination_label ?? "Destination"}</div>
+                      <div className="trip-meta">
+                        <span>{ride.distance_km} km</span>
+                        <span>{ride.duration_min} min</span>
+                        {ride.pricing_plan_name && <span>{ride.pricing_plan_name}</span>}
+                        <span>{fmtWhen(ride.created_at)}</span>
+                      </div>
+                    </div>
+                    <span className={`status-pill ${ride.payout_status}`}>{ride.payout_status}</span>
                   </button>
                 );
               })}
